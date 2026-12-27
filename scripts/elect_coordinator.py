@@ -506,6 +506,15 @@ class ElectionState:
 class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn() reverse-DNS lookup, which can stall on macOS.
+        import socketserver
+
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
 
 def start_election_server(port: int, state: ElectionState) -> http.server.ThreadingHTTPServer:
     """Start a threaded HTTP server exposing /score and /decision."""

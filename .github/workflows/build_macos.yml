@@ -504,7 +504,7 @@ jobs:
 
           NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
           echo "Starting macOS fbuildworker (${NCPU} cores) on port ${FASTBUILD_PORT}..."
-          "$FBUILD_WORKER_EXE" -console -cpus="${NCPU}" -minfreememory=128 >"$LOG_FILE" 2>&1 &
+          "$FBUILD_WORKER_EXE" -console -mode=dedicated -cpus=100% -minfreememory 128 >"$LOG_FILE" 2>&1 &
           WORKER_PID=$!
 
           python3 "${RUNNER_TEMP}/shard_sync.py" \
@@ -1447,7 +1447,7 @@ jobs:
           NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
           LOG_FILE="${RUNNER_TEMP}/fbuildworker-overflow.log"
           echo "Secondary shard finished early; morphing into fbuildworker (${NCPU} cores) to help Primary (job '${BUILD_JOB_NAME}') and remaining coordinators..."
-          "$FBUILD_WORKER_EXE" -console -cpus="${NCPU}" -minfreememory=128 >"$LOG_FILE" 2>&1 &
+          "$FBUILD_WORKER_EXE" -console -mode=dedicated -cpus=100% -minfreememory 128 >"$LOG_FILE" 2>&1 &
           WORKER_PID=$!
 
           python3 "${RUNNER_TEMP}/shard_sync.py" \

@@ -109,7 +109,24 @@ var (
   quotedItemRe          = regexp.MustCompile(`'([^']*)'`)
   volatileMacroRe       = regexp.MustCompile(`\b(?:__DATE__|__TIME__|MUSE_APP_BUILD_NUMBER|CMAKE_BUILD_NUMBER)\b`)
   nonLinkerBlockStartRe = regexp.MustCompile(`^\s*(?:VCXProject|VSSolution|Copy|CopyDir|RemoveDir|Test|CSAssembly|XCodeProject|TextFile|Unity)\s*\(`)
+  macOSSDKUsrIncludeRe  = regexp.MustCompile(`(^|\s)(?:-isystem\s+(?:"[^"]*\.sdk/usr/include/?"|\^'[^']*\.sdk/usr/include/?\^'|[^\s'"]+\.sdk/usr/include/?)|-I\s*(?:"[^"]*\.sdk/usr/include/?"|\^'[^']*\.sdk/usr/include/?\^'|[^\s'"]+\.sdk/usr/include/?))(\s|['"]|$)`)
 )
+
+// sanitizeMacOSSDKUsrInclude strips explicit -isystem/-I <MacOSX.sdk>/usr/include flags emitted by
+// CMake's FASTBuild generator (e.g. via Qt::PrintSupport -> Cups), which otherwise push C stdlib
+// headers ahead of libc++ <SDK>/usr/include/c++/v1 and break AppleClang <cstddef>/<cstdio>.
+func sanitizeMacOSSDKUsrInclude(line string) string {
+  if !strings.Contains(line, ".sdk/usr/include") {
+    return line
+  }
+  for {
+    next := macOSSDKUsrIncludeRe.ReplaceAllString(line, "$1$2")
+    if next == line {
+      return next
+    }
+    line = next
+  }
+}
 
 func main() {
   extraFilesPath := flag.String("msvc-extra-files", "", "path to newline-separated ExtraFiles for Compiler_C and Compiler_CXX")
@@ -751,6 +768,12 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     if len(shardTargets) > 0 {
       shardAliasName := fmt.Sprintf("shard_%d", shardIndex)
       output = append(output, formatAliasBlock("", shardAliasName, shardTargets)...)
+    }
+  }
+
+  for idx, line := range output {
+    if strings.Contains(line, ".sdk/usr/include") {
+      output[idx] = sanitizeMacOSSDKUsrInclude(line)
     }
   }
 
