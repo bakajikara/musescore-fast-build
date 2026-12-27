@@ -113,18 +113,22 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 - **When removable**:
   - Once CMake adds Swift support to the `FASTBuild` generator (or if upstream makes `package.sh` guard `.appex` signing/deployment automatically).
 
-## 10. macOS AppleClang SDK include order & `-Wno-gnu-line-marker`
+## 10. macOS AppleClang SDK include order, `-Wno-gnu-line-marker`, and `.ClangRewriteIncludes = false`
 
 - **Where**:
-  - `cmd/fbuild-unity-order/main.go` (`sanitizeMacOSCompilerOptions`)
+  - `cmd/fbuild-unity-order/main.go` (`sanitizeMacOSCompilerOptions`, `-clang-no-rewrite-includes`)
+  - `.github/workflows/build_macos.yml` (`-clang-no-rewrite-includes`)
 - **What**:
   - Strips bare `-isystem/-I <MacOSX.sdk>/usr/include` flags from FASTBuild `.CompilerOptions`.
   - Injects `-Wno-gnu-line-marker` before `-c` on macOS AppleClang `.CompilerOptions`.
+  - Sets `.ClangRewriteIncludes = false` on `Compiler_C` / `Compiler_CXX` / `Compiler_OBJC` / `Compiler_OBJCXX`.
 - **Why**:
   - CMake's FASTBuild generator passes explicit `-isystem <MacOSX.sdk>/usr/include` (e.g. via `Qt::PrintSupport` → CUPS) ahead of AppleClang's implicit `<MacOSX.sdk>/usr/include/c++/v1`, causing libc++ `<cstddef>`/`<cstdio>` include-order failures.
   - FASTBuild compiles from a separate preprocessed output containing `# 1 "..." 1 3` GNU line markers, which fails under AppleClang for third-party targets with `-Wpedantic -Werror` (such as `mnxdom`).
+  - FASTBuild's default `.ClangRewriteIncludes = true` invokes `clang -E -frewrite-includes`, which preserves unused `#define` directives verbatim in the preprocessed stream. Because `muse_framework_config.h` defines `MUSE_APP_BUILD_NUMBER` and `MUSE_APP_REVISION` (only expanded in `baseapplication.cpp`), every build-number bump or commit busted ~291 unrelated objects on macOS. Disabling `-frewrite-includes` switches Clang to standard `-E` (matching GCC/MSVC), stripping unused `#define` lines so only `baseapplication.cpp` misses.
 - **When removable**:
-  - When CMake's FASTBuild generator filters implicit SDK `usr/include` paths and FASTBuild/upstream suppresses `-Wgnu-line-marker` during preprocessed compilation.
+  - SDK include stripping and `-Wno-gnu-line-marker`: when CMake's FASTBuild generator filters implicit SDK `usr/include` paths and FASTBuild/upstream handles preprocessed line markers cleanly.
+  - `.ClangRewriteIncludes = false`: if upstream splits `MUSE_APP_BUILD_NUMBER`/`MUSE_APP_REVISION` out of `muse_framework_config.h` into a dedicated header included only by `baseapplication.cpp`.
 
 ## 11. macOS Tailscale MagicDNS reset & `HTTPServer.server_bind` reverse-DNS bypass
 

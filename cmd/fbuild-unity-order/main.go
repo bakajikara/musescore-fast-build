@@ -41,8 +41,9 @@ type rewriteOptions struct {
   emitPhase3BFF         bool
   lreleaseCacheDir      string
   lreleaseVersion       string
-  reuseLibsFrom         string
-  reuseRepoRoot         string
+  reuseLibsFrom          string
+  reuseRepoRoot          string
+  clangNoRewriteIncludes bool
 }
 
 type rewriteResult struct {
@@ -153,6 +154,7 @@ func main() {
   lreleasePendingOut := flag.String("lrelease-pending-out", "", "optional path to write JSON manifest of cache-missed .qm targets to store after build")
   reuseLibsFrom := flag.String("reuse-libs-from", "", "optional previous sibling build directory to reuse unchanged static libraries and standalone objects from")
   reuseRepoRoot := flag.String("reuse-repo-root", "", "optional repository root for transitive header scanning when -reuse-libs-from is set")
+  clangNoRewriteIncludes := flag.Bool("clang-no-rewrite-includes", false, "set .ClangRewriteIncludes = false on C/C++/ObjC Compiler() blocks so unused #define changes do not bust cache")
   flag.Parse()
 
   if flag.NArg() != 1 {
@@ -167,12 +169,13 @@ func main() {
   }
 
   opts := rewriteOptions{
-    workerConnectionLimit: *workerConnLimit,
-    decoupleCompileLibs:   *decoupleCompile,
-    shardCount:            *shardCount,
-    shardIndex:            *shardIndex,
-    shardWeights:          weights,
-    autogenCacheExe:       strings.TrimSpace(*autogenCacheExe),
+    workerConnectionLimit:  *workerConnLimit,
+    decoupleCompileLibs:    *decoupleCompile,
+    shardCount:             *shardCount,
+    shardIndex:             *shardIndex,
+    shardWeights:           weights,
+    autogenCacheExe:        strings.TrimSpace(*autogenCacheExe),
+    clangNoRewriteIncludes: *clangNoRewriteIncludes,
     emitPhase3BFF:         strings.TrimSpace(*phase3BFFOut) != "",
     lreleaseCacheDir:      strings.TrimSpace(*lreleaseCacheDir),
     lreleaseVersion:       strings.TrimSpace(*lreleaseVersion),
@@ -537,16 +540,20 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       if err != nil {
         return rewriteResult{}, fmt.Errorf("Compiler(%s) at line %d: %w", compName, i+1, err)
       }
-      if len(opts.msvcExtraFiles) > 0 && (compName == "Compiler_C" || compName == "Compiler_CXX" || compName == "Compiler_OBJC" || compName == "Compiler_OBJCXX") {
-        rewritten, err := rewriteCompilerExtraFiles(afterPass2[i:blockEnd+1], opts.msvcExtraFiles)
+      isNativeCompiler := compName == "Compiler_C" || compName == "Compiler_CXX" || compName == "Compiler_OBJC" || compName == "Compiler_OBJCXX"
+      block := afterPass2[i : blockEnd+1]
+      if isNativeCompiler && len(opts.msvcExtraFiles) > 0 {
+        rewritten, err := rewriteCompilerExtraFiles(block, opts.msvcExtraFiles)
         if err != nil {
           return rewriteResult{}, fmt.Errorf("Compiler(%s): %w", compName, err)
         }
         updatedMSVC++
-        output = append(output, rewritten...)
-      } else {
-        output = append(output, afterPass2[i:blockEnd+1]...)
+        block = rewritten
       }
+      if isNativeCompiler && opts.clangNoRewriteIncludes {
+        block = rewriteCompilerBoolProp(block, "ClangRewriteIncludes", false)
+      }
+      output = append(output, block...)
       i = blockEnd + 1
       continue
     }
@@ -2596,6 +2603,46 @@ func rewriteSettingsWorkerLimit(blockLines []string, limit int) []string {
   result := make([]string, 0, len(out)+1)
   result = append(result, out[:insertPos]...)
   result = append(result, settingLine)
+  result = append(result, out[insertPos:]...)
+  return result
+}
+
+func rewriteCompilerBoolProp(blockLines []string, prop string, val bool) []string {
+  valStr := "false"
+  if val {
+    valStr = "true"
+  }
+  out := make([]string, 0, len(blockLines)+1)
+  indent := "  "
+  replaced := false
+  for _, line := range blockLines {
+    trimmed := strings.TrimSpace(line)
+    if strings.HasPrefix(trimmed, ".") && !strings.HasPrefix(trimmed, "."+prop+" ") && !strings.HasPrefix(trimmed, "."+prop+"=") {
+      if idx := strings.Index(line, "."); idx > 0 {
+        indent = line[:idx]
+      }
+    }
+    if bm := assignBoolRe.FindStringSubmatch(line); bm != nil && bm[1] == prop {
+      if idx := strings.Index(line, "."); idx > 0 {
+        indent = line[:idx]
+      }
+      out = append(out, fmt.Sprintf("%s.%s = %s", indent, prop, valStr))
+      replaced = true
+      continue
+    }
+    out = append(out, line)
+  }
+  if replaced {
+    return out
+  }
+  insertPos := len(out) - 1
+  if insertPos < 0 {
+    insertPos = 0
+  }
+  propLine := fmt.Sprintf("%s.%s = %s", indent, prop, valStr)
+  result := make([]string, 0, len(out)+1)
+  result = append(result, out[:insertPos]...)
+  result = append(result, propLine)
   result = append(result, out[insertPos:]...)
   return result
 }

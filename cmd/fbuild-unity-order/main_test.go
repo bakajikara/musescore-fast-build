@@ -1598,6 +1598,44 @@ func TestSanitizeMacOSCompilerOptions(t *testing.T) {
   }
 }
 
+func TestClangNoRewriteIncludes(t *testing.T) {
+  tmpDir := t.TempDir()
+  input := strings.Join([]string{
+    "Compiler( 'Compiler_CXX' )",
+    "{",
+    "  .Executable = '/usr/bin/clang++'",
+    "}",
+    "Compiler( 'Compiler_OBJCXX' )",
+    "{",
+    "  .Executable = '/usr/bin/clang++'",
+    "  .ClangRewriteIncludes = true",
+    "}",
+    "Compiler( 'Compiler_Other' )",
+    "{",
+    "  .Executable = '/usr/bin/custom'",
+    "}",
+    "Alias( 'all' )",
+    "{",
+    "  .Targets = {}",
+    "}",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    clangNoRewriteIncludes: true,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  if strings.Count(res.bffContent, ".ClangRewriteIncludes = false") != 2 {
+    t.Fatalf("expected 2 .ClangRewriteIncludes = false entries, got:\n%s", res.bffContent)
+  }
+  if strings.Contains(res.bffContent, ".ClangRewriteIncludes = true") {
+    t.Fatalf("expected existing .ClangRewriteIncludes = true to be replaced, got:\n%s", res.bffContent)
+  }
+}
+
 
 
 

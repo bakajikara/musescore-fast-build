@@ -1297,6 +1297,7 @@ jobs:
           UNITY_ARGS=(
             -worker-connection-limit 32
             -decouple-compile-libs
+            -clang-no-rewrite-includes
             -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache"
             -lrelease-cache-dir "$LRELEASE_CACHE_DIR"
             -lrelease-version "$LRELEASE_VERSION"
@@ -1400,6 +1401,7 @@ jobs:
               "${RUNNER_TEMP}/fbuild-unity-order" \
                 -worker-connection-limit 32 \
                 -decouple-compile-libs \
+                -clang-no-rewrite-includes \
                 -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache" \
                 -lrelease-cache-dir "$LRELEASE_CACHE_DIR" \
                 -lrelease-version "$LRELEASE_VERSION" \
