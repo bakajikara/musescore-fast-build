@@ -775,7 +775,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
+          "$FBUILD_WORKER_EXE" -cpus=100% -mode=dedicated > "$LOG_FILE" 2>&1 &
           WORKER_PID=$!
 
           python3 - "${FASTBUILD_PORT}" <<'PY'
@@ -1394,11 +1394,16 @@ jobs:
           if [ -n "$LRELEASE_PATH" ]; then LRELEASE_HASH=$(sha256sum "$LRELEASE_PATH" | awk '{print $1}'); fi
           LRELEASE_VERSION="${QT_VERSION}-${LRELEASE_HASH:0:12}"
 
-          # Record GCC distributed compiler ExtraFiles (as, cc1, cc1plus) so remote fbuildworkers match exact GCC 14.
+          # Record GCC distributed compiler ExtraFiles (as, cc1, cc1plus) using absolute paths.
           {
-            gcc -print-prog-name=as
-            gcc -print-prog-name=cc1
-            gcc -print-prog-name=cc1plus
+            for prog in as cc1 cc1plus; do
+              p=$(gcc -print-prog-name="$prog")
+              if [ -f "$p" ]; then
+                printf '%s\n' "$p"
+              elif resolved=$(command -v "$p" 2>/dev/null); then
+                printf '%s\n' "$resolved"
+              fi
+            done
           } | awk 'NF && !seen[$0]++' > "${RUNNER_TEMP}/gcc-extra-files.txt"
           echo "GCC ExtraFiles:"
           cat "${RUNNER_TEMP}/gcc-extra-files.txt"
@@ -1864,7 +1869,7 @@ jobs:
           trap cleanup EXIT
 
           echo "Secondary shard finished early; morphing into fbuildworker to help remaining coordinators..."
-          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
+          "$FBUILD_WORKER_EXE" -cpus=100% -mode=dedicated > "$LOG_FILE" 2>&1 &
           WORKER_PID=$!
 
           echo "Waiting for Primary (${PRIMARY_IP:-api-fallback}:${CONTROL_PORT}, job '${BUILD_JOB_NAME}')..."
@@ -2181,7 +2186,10 @@ jobs:
 
           QML_MISSES=$(printf '%s' "$QML_STATS" | sed -n 's/.* \([0-9]*\) misses.*/\1/p')
           AUTOGEN_MISSES=$(printf '%s' "$AUTOGEN_STATS" | sed -n 's/.* \([0-9]*\) misses.*/\1/p')
-          LRELEASE_SAVED=$(sed -n 's/^LRELEASE_SAVED=\([0-9]*\).*/\1/p' "${RUNNER_TEMP}/lrelease-save.log" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+          LRELEASE_SAVED="0"
+          if [ -f "${RUNNER_TEMP}/lrelease-save.log" ]; then
+            LRELEASE_SAVED=$(sed -n 's/^LRELEASE_SAVED=\([0-9]*\).*/\1/p' "${RUNNER_TEMP}/lrelease-save.log" | awk '{s+=$1} END{print s+0}')
+          fi
 
           SAVE_META="false"
           if [ -z "$RESTORE_META_KEY" ] \
