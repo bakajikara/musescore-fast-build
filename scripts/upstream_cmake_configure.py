@@ -16,11 +16,20 @@ import tempfile
 FASTBUILD_OVERRIDE_KEYS = {
     "CMAKE_UNITY_BUILD",
     "MUSE_COMPILE_USE_COMPILER_CACHE",
+    "MUSE_COMPILE_USE_PCH",
     "CMAKE_LINKER",
     "CMAKE_FASTBUILD_CACHE_PATH",
     "CMAKE_FASTBUILD_USE_LIGHTCACHE",
     "CMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC",
 }
+
+LINUX_TARGETS = {"linux_x64", "vtest", "utest"}
+
+LINKER_FLAG_VARS = (
+    "CMAKE_EXE_LINKER_FLAGS",
+    "CMAKE_SHARED_LINKER_FLAGS",
+    "CMAKE_MODULE_LINKER_FLAGS",
+)
 
 
 def is_configure_invocation(args: list[str]) -> bool:
@@ -75,11 +84,12 @@ def rewrite_cmake_args(
     args: list[str],
     cache_path: str,
     linker_path: str = "",
+    linker_flags: str = "",
 ) -> list[str]:
     """Rewrite upstream Ninja CMake args to FASTBuild and apply FASTBuild overrides."""
     rewritten: list[str] = []
     replaced_generator = False
-    existing_exe_linker_flags: list[str] = []
+    existing_linker_flags: dict[str, list[str]] = {k: [] for k in LINKER_FLAG_VARS}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -98,11 +108,11 @@ def rewrite_cmake_args(
         if key in FASTBUILD_OVERRIDE_KEYS:
             i += 1
             continue
-        if linker_path and key == "CMAKE_EXE_LINKER_FLAGS":
+        if (linker_path and key == "CMAKE_EXE_LINKER_FLAGS") or (linker_flags and key in existing_linker_flags):
             normalized = _normalize_define_arg(arg)
             val = normalized.split("=", 1)[1].strip()
             if val:
-                existing_exe_linker_flags.append(val)
+                existing_linker_flags[key].append(val)
             i += 1
             continue
 
@@ -112,11 +122,13 @@ def rewrite_cmake_args(
     if not replaced_generator:
         rewritten.extend(["-G", "FASTBuild"])
 
-    # Keep CMAKE_UNITY_BUILD=OFF so FASTBuild enables per-target UNITY_BUILD while skipping third-party targets.
+    # Keep CMAKE_UNITY_BUILD=OFF so FASTBuild enables per-target UNITY_BUILD while skipping third-party targets,
+    # and disable PCH because GCC/MSVC precompiled headers reduce FASTBuild cacheability and distribution.
     rewritten.extend(
         [
             "-DCMAKE_UNITY_BUILD=OFF",
             "-DMUSE_COMPILE_USE_COMPILER_CACHE=OFF",
+            "-DMUSE_COMPILE_USE_PCH=OFF",
             f"-DCMAKE_FASTBUILD_CACHE_PATH={cache_path}",
             "-DCMAKE_FASTBUILD_USE_LIGHTCACHE=OFF",
             "-DCMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC=ON",
@@ -125,16 +137,24 @@ def rewrite_cmake_args(
     if linker_path:
         rewritten.append(f"-DCMAKE_LINKER={linker_path}")
         # Prevent lld-link from synthesizing an asm.v1 trustInfo that corrupts merged manifests (ms_asmv1:level).
-        merged_flags = " ".join(existing_exe_linker_flags)
+        merged_flags = " ".join(existing_linker_flags["CMAKE_EXE_LINKER_FLAGS"])
         if "/manifestuac:no" not in merged_flags.lower():
             merged_flags = (merged_flags + " /MANIFESTUAC:NO").strip()
+        if linker_flags and linker_flags not in merged_flags:
+            merged_flags = (merged_flags + " " + linker_flags).strip()
         rewritten.append(f"-DCMAKE_EXE_LINKER_FLAGS={merged_flags}")
+    elif linker_flags:
+        for var_name in LINKER_FLAG_VARS:
+            merged_flags = " ".join(existing_linker_flags[var_name])
+            if linker_flags not in merged_flags:
+                merged_flags = (merged_flags + " " + linker_flags).strip()
+            rewritten.append(f"-D{var_name}={merged_flags}")
 
     return rewritten
 
 
 def _to_bash_path(path: str) -> str:
-    """Convert a native path to a forward-slash path usable by Git Bash."""
+    """Convert a native path to a forward-slash path usable by Git Bash and POSIX sh."""
     return os.path.abspath(path).replace("\\", "/")
 
 
@@ -147,6 +167,8 @@ def _write_bash_env(
     linker_path: str,
     revision: str,
     target_ref: str,
+    linker_flags: str = "",
+    exit_on_ninja: bool = False,
 ) -> None:
     """Write a BASH_ENV hook that shims cmake, ninja, and git for upstream build scripts."""
     python_exe = shlex.quote(_to_bash_path(sys.executable))
@@ -155,8 +177,27 @@ def _write_bash_env(
     marker_bash = shlex.quote(_to_bash_path(marker_file))
     cache_q = shlex.quote(cache_path)
     linker_q = shlex.quote(linker_path)
+    linker_flags_q = shlex.quote(linker_flags)
     revision_q = shlex.quote(revision)
     ref_q = shlex.quote(target_ref)
+
+    ninja_action = "exit 0" if exit_on_ninja else "return 0"
+    bash_shim = ""
+    if exit_on_ninja:
+        # Stop upstream vtest build_and_pack.sh right before make_appimage.sh during configure-only pass.
+        bash_shim = """
+bash() {
+  for arg in "$@"; do
+    case "$arg" in
+      *make_appimage.sh)
+        echo "Skipping make_appimage.sh under FASTBuild configure shim: $*"
+        exit 0
+        ;;
+    esac
+  done
+  command bash "$@"
+}
+"""
 
     content = f"""cmake() {{
   {python_exe} {script_bash} \\
@@ -165,6 +206,7 @@ def _write_bash_env(
     --marker-file {marker_bash} \\
     --cache-path {cache_q} \\
     --linker {linker_q} \\
+    --linker-flags={linker_flags_q} \\
     -- "$@"
 }}
 
@@ -174,7 +216,7 @@ ninja() {{
     return 0
   fi
   echo "Skipping ninja invocation under FASTBuild configure shim: $*"
-  return 0
+  {ninja_action}
 }}
 
 git() {{
@@ -188,7 +230,7 @@ git() {{
   fi
   command git "$@"
 }}
-"""
+{bash_shim}"""
     with open(bash_env_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
 
@@ -262,6 +304,7 @@ def cmd_shim_cmake(args: argparse.Namespace, forwarded: list[str]) -> int:
         forwarded,
         cache_path=args.cache_path,
         linker_path=args.linker,
+        linker_flags=args.linker_flags,
     )
     print(f"FASTBuild configure (inherited from upstream): {' '.join(rewritten)}", flush=True)
     res = subprocess.run([args.real_cmake, *rewritten])
@@ -287,25 +330,45 @@ def build_upstream_windows_cmd(target: str, build_number: str) -> list[str]:
     ]
 
 
+def build_upstream_linux_cmd(target: str, build_number: str) -> tuple[list[str], str]:
+    """Build the upstream Linux CI script command line and expected build directory."""
+    if target == "linux_x64":
+        return (
+            ["bash", "./buildscripts/ci/linux/build.sh", "-n", build_number, "--arch", "x86_64", "--build-pipewire"],
+            "build.release",
+        )
+    if target == "utest":
+        return (["bash", "./buildscripts/ci/linux/build_utest.sh"], "build.debug")
+    if target == "vtest":
+        return (["bash", "./buildscripts/ci/vtests/build_and_pack.sh"], "build.debug")
+    raise ValueError(f"Unsupported Linux target: {target}")
+
+
 def cmd_configure(args: argparse.Namespace) -> int:
-    """Run upstream buildscripts/ci/windows/build.bat under a BASH_ENV FASTBuild configure shim."""
+    """Run upstream build script under a BASH_ENV FASTBuild configure shim."""
     repo_dir = os.path.abspath(args.repo_dir)
     real_cmake = args.real_cmake or shutil.which("cmake")
     if not real_cmake:
         print("::error::cmake executable not found on PATH", file=sys.stderr)
         return 1
 
-    build_bat = os.path.join(repo_dir, "buildscripts", "ci", "windows", "build.bat")
-    if not os.path.isfile(build_bat):
-        return _run_direct_fallback(
-            repo_dir=repo_dir,
-            real_cmake=real_cmake,
-            build_number=args.build_number,
-            revision=args.revision,
-            cache_path=args.cache_path,
-            linker_path=args.linker,
-            target=args.target,
-        )
+    is_linux_target = args.target in LINUX_TARGETS
+    if is_linux_target:
+        cmd, expected_build_dir = build_upstream_linux_cmd(args.target, args.build_number)
+    else:
+        build_bat = os.path.join(repo_dir, "buildscripts", "ci", "windows", "build.bat")
+        if not os.path.isfile(build_bat):
+            return _run_direct_fallback(
+                repo_dir=repo_dir,
+                real_cmake=real_cmake,
+                build_number=args.build_number,
+                revision=args.revision,
+                cache_path=args.cache_path,
+                linker_path=args.linker,
+                target=args.target,
+            )
+        cmd = build_upstream_windows_cmd(args.target, args.build_number)
+        expected_build_dir = "build.release"
 
     with tempfile.TemporaryDirectory(prefix="fb-cmake-shim-") as tmp_dir:
         bash_env_path = os.path.join(tmp_dir, "bash_env.sh")
@@ -317,25 +380,26 @@ def cmd_configure(args: argparse.Namespace) -> int:
             marker_file=marker_file,
             cache_path=args.cache_path,
             linker_path=args.linker,
+            linker_flags=args.linker_flags,
             revision=args.revision,
             target_ref=args.target_ref,
+            exit_on_ninja=is_linux_target,
         )
 
         env = os.environ.copy()
         env["BASH_ENV"] = _to_bash_path(bash_env_path)
         env["CMAKE_GENERATOR"] = "FASTBuild"
 
-        cmd = build_upstream_windows_cmd(args.target, args.build_number)
         print(f"Running upstream build script under FASTBuild configure shim: {' '.join(cmd)}", flush=True)
         res = subprocess.run(cmd, cwd=repo_dir, env=env)
         if res.returncode != 0:
-            print(f"::error::Upstream build.bat exited with code {res.returncode}", file=sys.stderr)
+            print(f"::error::Upstream build script exited with code {res.returncode}", file=sys.stderr)
             return res.returncode
 
-        bff_path = os.path.join(repo_dir, "build.release", "fbuild.bff")
+        bff_path = os.path.join(repo_dir, expected_build_dir, "fbuild.bff")
         if not os.path.isfile(marker_file) or not os.path.isfile(bff_path):
             print(
-                "::error::Upstream build.bat completed without producing build.release/fbuild.bff via FASTBuild shim",
+                f"::error::Upstream build script completed without producing {expected_build_dir}/fbuild.bff via FASTBuild shim",
                 file=sys.stderr,
             )
             return 1
@@ -355,7 +419,11 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
 
     parser = argparse.ArgumentParser(description="Inherit upstream MuseScore CMake flags for FASTBuild.")
     parser.add_argument("--mode", required=True, choices=["configure", "shim-cmake"])
-    parser.add_argument("--target", default="windows_portable", choices=["windows_portable", "windows_x64"])
+    parser.add_argument(
+        "--target",
+        default="windows_portable",
+        choices=["windows_portable", "windows_x64", "linux_x64", "vtest", "utest"],
+    )
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--real-cmake", default="")
     parser.add_argument("--marker-file", default="")
@@ -364,6 +432,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--target-ref", default="main")
     parser.add_argument("--cache-path", default="D:/a/.fbuild-cache")
     parser.add_argument("--linker", default="")
+    parser.add_argument("--linker-flags", default="")
     return parser.parse_args(own_argv), forwarded
 
 

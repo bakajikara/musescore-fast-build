@@ -136,6 +136,84 @@ ninja install
         self.assertEqual(x64_cmd[x64_cmd.index("--portable") + 1], "OFF")
         self.assertEqual(x64_cmd[x64_cmd.index("-n") + 1], "261227063")
 
+    def test_rewrite_cmake_args_applies_linux_mold_linker_flags_and_disables_pch(self) -> None:
+        got = ucc.rewrite_cmake_args(
+            ["..", "-GNinja", "-DMUSE_COMPILE_USE_PCH=ON", "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--as-needed"],
+            cache_path="/tmp/fbuild-cache",
+            linker_flags="-fuse-ld=mold",
+        )
+        self.assertIn("-DMUSE_COMPILE_USE_PCH=OFF", got)
+        self.assertNotIn("-DMUSE_COMPILE_USE_PCH=ON", got)
+        self.assertIn("-DCMAKE_EXE_LINKER_FLAGS=-Wl,--as-needed -fuse-ld=mold", got)
+        self.assertIn("-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold", got)
+        self.assertIn("-DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=mold", got)
+
+    def test_build_upstream_linux_cmd(self) -> None:
+        x64_cmd, x64_dir = ucc.build_upstream_linux_cmd("linux_x64", "261227063")
+        self.assertEqual(x64_dir, "build.release")
+        self.assertIn("--build-pipewire", x64_cmd)
+        self.assertEqual(x64_cmd[x64_cmd.index("-n") + 1], "261227063")
+
+        utest_cmd, utest_dir = ucc.build_upstream_linux_cmd("utest", "261227063")
+        self.assertEqual(utest_dir, "build.debug")
+        self.assertIn("./buildscripts/ci/linux/build_utest.sh", utest_cmd)
+
+        vtest_cmd, vtest_dir = ucc.build_upstream_linux_cmd("vtest", "261227063")
+        self.assertEqual(vtest_dir, "build.debug")
+        self.assertIn("./buildscripts/ci/vtests/build_and_pack.sh", vtest_cmd)
+
+    def test_linux_bash_env_stops_after_cmake_on_ninja_and_skips_make_appimage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cmake = os.path.join(tmp, "fake_cmake.py")
+            marker = os.path.join(tmp, "marker.json")
+            bash_env = os.path.join(tmp, "bash_env.sh")
+            with open(fake_cmake, "w", encoding="utf-8") as fh:
+                fh.write(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+            os.chmod(fake_cmake, os.stat(fake_cmake).st_mode | stat.S_IXUSR)
+
+            ucc._write_bash_env(
+                bash_env_path=bash_env,
+                script_path=os.path.abspath(ucc.__file__),
+                real_cmake=fake_cmake,
+                marker_file=marker,
+                cache_path="/tmp/fb-cache",
+                linker_path="",
+                revision="abc1234",
+                target_ref="main",
+                linker_flags="-fuse-ld=mold",
+                exit_on_ninja=True,
+            )
+
+            outer = os.path.join(tmp, "outer.sh")
+            inner = os.path.join(tmp, "ninja_build.sh")
+            with open(inner, "w", encoding="utf-8") as fh:
+                fh.write(
+                    """#!/usr/bin/env bash
+set -euo pipefail
+cmake .. -GNinja -DCMAKE_BUILD_TYPE=Debug
+ninja -j 4
+# Must never execute past ninja -j 4 during configure-only pass
+exit 99
+"""
+                )
+            with open(outer, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""#!/usr/bin/env bash
+set -euo pipefail
+bash "{inner}"
+echo "POST_NINJA_OK"
+bash ./buildscripts/ci/linux/tools/make_appimage.sh /nonexistent foo.AppImage
+# Must never execute past make_appimage.sh during configure-only pass
+exit 88
+"""
+                )
+            env = os.environ.copy()
+            env["BASH_ENV"] = bash_env
+            res = subprocess.run(["bash", outer], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            self.assertIn("POST_NINJA_OK", res.stdout)
+            self.assertTrue(os.path.isfile(marker))
+
 
 if __name__ == "__main__":
     unittest.main()

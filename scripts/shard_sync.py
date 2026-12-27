@@ -130,6 +130,11 @@ def extract_tar_stream(
                         out_fh.write(buf)
                         written += len(buf)
                 os.replace(tmp_path, dest_path)
+                if os.name != "nt" and (member.mode & 0o111):
+                    try:
+                        os.chmod(dest_path, member.mode & 0o777)
+                    except OSError:
+                        pass
             except BaseException:
                 if os.path.exists(tmp_path):
                     try:
@@ -692,7 +697,12 @@ def check_github_build_done(job_name: str, step_name: str) -> str:
         nodes = [j for j in jobs if str(j.get("name") or "").rsplit(" / ", 1)[-1].startswith("node (")]
         for j in nodes:
             for s in j.get("steps") or []:
-                if s.get("name") in ("Generate PortableApps launcher", "Prepare caches and write summary"):
+                if s.get("name") in (
+                    "Generate PortableApps launcher",
+                    "Package AppImage",
+                    "Run distributed tests",
+                    "Prepare caches and write summary",
+                ):
                     if s.get("status") in ("in_progress", "completed") and s.get("conclusion") != "skipped":
                         return "done:primary_post"
         coords = []

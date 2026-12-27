@@ -113,19 +113,20 @@ var (
 
 func main() {
   extraFilesPath := flag.String("msvc-extra-files", "", "path to newline-separated ExtraFiles for Compiler_C and Compiler_CXX")
+  compilerExtraFilesPath := flag.String("compiler-extra-files", "", "cross-platform alias for -msvc-extra-files")
   statsOutPath := flag.String("stats-out", "", "path to write JSON build object/library counts")
   workerConnLimit := flag.Int("worker-connection-limit", 0, "optional FASTBuild Settings .WorkerConnectionLimit override (default 0 = unchanged)")
   decoupleCompile := flag.Bool("decouple-compile-libs", false, "decouple ObjectList and autogen dependencies from upstream static Library nodes")
   shardCount := flag.Int("shard-count", 1, "total number of coordinator shards (default 1 = no sharding)")
   shardIndex := flag.Int("shard-index", 1, "1-based index of this coordinator shard (1 = primary, 2..K = secondary)")
   shardWeightsArg := flag.String("shard-weights", "", "optional comma-separated positive coordinator speed weights for sharding")
-  shardManifestOut := flag.String("shard-manifest-out", "", "optional path to write JSON manifest of .lib paths owned by this shard")
+  shardManifestOut := flag.String("shard-manifest-out", "", "optional path to write JSON manifest of .lib/.a paths owned by this shard")
   autogenCacheExe := flag.String("autogen-cache-exe", "", "optional path to autogen-cache wrapper executable for cmake_autogen Exec nodes")
   phase3BFFOut := flag.String("phase3-bff", "", "optional path to write a minimal link-only BFF for Primary Phase 3 (skips already-run Execs)")
   lreleaseCacheDir := flag.String("lrelease-cache-dir", "", "optional cache directory for precompiled .qm translation files")
   lreleaseVersion := flag.String("lrelease-version", "", "version/hash string for lrelease cache key invalidation")
   lreleasePendingOut := flag.String("lrelease-pending-out", "", "optional path to write JSON manifest of cache-missed .qm targets to store after build")
-  reuseLibsFrom := flag.String("reuse-libs-from", "", "optional previous sibling build directory to reuse unchanged .lib and standalone .obj outputs from")
+  reuseLibsFrom := flag.String("reuse-libs-from", "", "optional previous sibling build directory to reuse unchanged static libraries and standalone objects from")
   reuseRepoRoot := flag.String("reuse-repo-root", "", "optional repository root for transitive header scanning when -reuse-libs-from is set")
   flag.Parse()
 
@@ -153,10 +154,14 @@ func main() {
     reuseLibsFrom:         strings.TrimSpace(*reuseLibsFrom),
     reuseRepoRoot:         strings.TrimSpace(*reuseRepoRoot),
   }
-  if *extraFilesPath != "" {
-    extras, err := readLinesFile(*extraFilesPath)
+  resolvedExtraPath := strings.TrimSpace(*compilerExtraFilesPath)
+  if resolvedExtraPath == "" {
+    resolvedExtraPath = strings.TrimSpace(*extraFilesPath)
+  }
+  if resolvedExtraPath != "" {
+    extras, err := readLinesFile(resolvedExtraPath)
     if err != nil {
-      fmt.Fprintf(os.Stderr, "fbuild-unity-order: read %s: %v\n", *extraFilesPath, err)
+      fmt.Fprintf(os.Stderr, "fbuild-unity-order: read %s: %v\n", resolvedExtraPath, err)
       os.Exit(1)
     }
     opts.msvcExtraFiles = extras
@@ -1123,6 +1128,11 @@ func pathBase(p string) string {
   return p[idx+1:]
 }
 
+func hasObjectExt(p string) bool {
+  low := strings.ToLower(p)
+  return strings.HasSuffix(low, ".obj") || strings.HasSuffix(low, ".o")
+}
+
 func recordOwnedObjects(
   objListName string,
   blockLines []string,
@@ -1131,7 +1141,8 @@ func recordOwnedObjects(
 ) {
   var outPath string
   var inputRoot string
-  outExt := ".obj"
+  var compilerOpts string
+  outExt := ""
   keepBaseExt := false
   var inputFiles []string
 
@@ -1144,6 +1155,8 @@ func recordOwnedObjects(
         outExt = sm[2]
       } else if sm[1] == "CompilerInputFilesRoot" {
         inputRoot = sm[2]
+      } else if sm[1] == "CompilerOptions" {
+        compilerOpts = sm[2]
       }
       i++
       continue
@@ -1168,6 +1181,16 @@ func recordOwnedObjects(
 
   if outPath == "" || len(inputFiles) == 0 {
     return
+  }
+  if outExt == "" {
+    lowOpts := strings.ToLower(compilerOpts)
+    if strings.Contains(lowOpts, "/fo") {
+      outExt = ".obj"
+    } else if strings.Contains(lowOpts, " -o ") || strings.HasPrefix(strings.TrimSpace(lowOpts), "-o ") {
+      outExt = ".o"
+    } else {
+      outExt = ".obj"
+    }
   }
 
   normRoot := ""
@@ -1935,7 +1958,7 @@ func buildShardPlan(
     for _, inp := range libInputs[libName] {
       if cnt, ok := objListFileCount[inp]; ok {
         objCount += cnt
-      } else if strings.HasSuffix(strings.ToLower(inp), ".obj") {
+      } else if hasObjectExt(inp) {
         objCount++
       }
     }
@@ -2478,26 +2501,30 @@ func isCMakeExePath(p string) bool {
   return base == "cmake.exe" || base == "cmake"
 }
 
-func extractBatScriptPath(execArgs string, bffDir string) string {
+func extractScriptPath(execArgs string, bffDir string) (string, bool) {
   trimmed := strings.TrimSpace(execArgs)
   lower := strings.ToLower(trimmed)
   if strings.HasPrefix(lower, "/c ") || strings.HasPrefix(lower, "/c\t") {
     trimmed = strings.TrimSpace(trimmed[2:])
   } else if strings.HasPrefix(lower, "/q /c ") {
     trimmed = strings.TrimSpace(trimmed[5:])
+  } else if strings.HasPrefix(lower, "-c ") || strings.HasPrefix(lower, "-c\t") {
+    trimmed = strings.TrimSpace(trimmed[2:])
   }
   trimmed = strings.Trim(trimmed, `"'`)
-  if !strings.HasSuffix(strings.ToLower(trimmed), ".bat") {
-    return ""
+  low := strings.ToLower(trimmed)
+  isShell := strings.HasSuffix(low, ".sh")
+  if !strings.HasSuffix(low, ".bat") && !isShell {
+    return "", false
   }
   if filepath.IsAbs(trimmed) || isWindowsAbs(trimmed) {
-    return trimmed
+    return trimmed, isShell
   }
-  return filepath.Join(bffDir, trimmed)
+  return filepath.Join(bffDir, trimmed), isShell
 }
 
 // wrapAutogenExecBlock rewrites cmake -E cmake_autogen invocations either directly in
-// Exec() properties or inside CMake-generated .bat scripts to run via autogenCacheExe.
+// Exec() properties or inside CMake-generated .bat/.sh scripts to run via autogenCacheExe.
 func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe string) ([]string, bool, error) {
   execExe := parseStringPropFromBlock(blockLines, "ExecExecutable")
   execArgs := parseStringPropFromBlock(blockLines, "ExecArguments")
@@ -2505,7 +2532,7 @@ func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe st
     return blockLines, false, nil
   }
 
-  // Case 1: direct cmake.exe -E cmake_autogen invocation inside Exec().
+  // Case 1: direct cmake -E cmake_autogen invocation inside Exec().
   if isCMakeExePath(execExe) && strings.Contains(execArgs, "cmake_autogen") {
     out := make([]string, len(blockLines))
     copy(out, blockLines)
@@ -2525,12 +2552,12 @@ func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe st
     return out, true, nil
   }
 
-  // Case 2: cmd.exe /C <script.bat> where the script calls cmake -E cmake_autogen.
-  batPath := extractBatScriptPath(execArgs, bffDir)
-  if batPath == "" {
+  // Case 2: cmd.exe /C <script.bat> or /bin/sh <script.sh> calling cmake -E cmake_autogen.
+  scriptPath, isShell := extractScriptPath(execArgs, bffDir)
+  if scriptPath == "" {
     return blockLines, false, nil
   }
-  raw, err := os.ReadFile(batPath)
+  raw, err := os.ReadFile(scriptPath)
   if err != nil {
     return blockLines, false, nil
   }
@@ -2553,8 +2580,11 @@ func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe st
     leadingLen := len(line) - len(strings.TrimLeft(line, " \t"))
     prefix := line[:leadingLen]
     rest := line[leadingLen:]
-    // Preserve optional "call " prefix on Windows batch commands.
-    if len(rest) >= 5 && strings.EqualFold(rest[:5], "call ") {
+    // Preserve optional "call " prefix on Windows batch commands or "exec " on POSIX shell scripts.
+    if !isShell && len(rest) >= 5 && strings.EqualFold(rest[:5], "call ") {
+      prefix += rest[:5]
+      rest = rest[5:]
+    } else if isShell && strings.HasPrefix(rest, "exec ") {
       prefix += rest[:5]
       rest = rest[5:]
     }
@@ -2569,8 +2599,14 @@ func wrapAutogenExecBlock(blockLines []string, bffDir string, autogenCacheExe st
   if crlf {
     sep = "\r\n"
   }
-  if err := os.WriteFile(batPath, []byte(strings.Join(lines, sep)), 0644); err != nil {
-    return nil, false, fmt.Errorf("update autogen script %s: %w", batPath, err)
+  mode := os.FileMode(0644)
+  if st, stErr := os.Stat(scriptPath); stErr == nil {
+    mode = st.Mode().Perm()
+  } else if isShell {
+    mode = 0755
+  }
+  if err := os.WriteFile(scriptPath, []byte(strings.Join(lines, sep)), mode); err != nil {
+    return nil, false, fmt.Errorf("update autogen script %s: %w", scriptPath, err)
   }
   return blockLines, true, nil
 }

@@ -1222,5 +1222,111 @@ func TestRewriteBFFCachesLreleaseExecs(t *testing.T) {
   }
 }
 
+func TestRewriteBFFLinuxShellAutogenAndPosixObjects(t *testing.T) {
+  tmpDir := t.TempDir()
+  shPath := filepath.Join(tmpDir, "autogen_foo.sh")
+  shContent := "#!/bin/sh\nset -e\n/usr/bin/cmake -E cmake_autogen /tmp/build/CMakeFiles/foo_autogen.dir/AutogenInfo.json Debug\n"
+  if err := os.WriteFile(shPath, []byte(shContent), 0755); err != nil {
+    t.Fatalf("write sh script: %v", err)
+  }
+
+  input := `Settings
+{
+  .Environment = { 'PATH=/usr/bin' }
+}
+Compiler( 'Compiler_CXX' )
+{
+  .Executable = '/usr/bin/g++'
+  .CompilerFamily = 'gcc'
+}
+Exec( 'foo_autogen_exec' )
+{
+  .ExecExecutable = '/bin/sh'
+  .ExecArguments = '-c "` + shPath + `"'
+  .ExecOutput = '/tmp/build/foo_autogen/timestamp'
+}
+ObjectList( 'libA-objs' )
+{
+  .Compiler = 'Compiler_CXX'
+  .CompilerOptions = '-c "%1" -o "%2"'
+  .CompilerOutputPath = '/tmp/build/a'
+  .CompilerOutputKeepBaseExtension = true
+  .CompilerInputFiles = { '/src/a.cpp' }
+}
+Library( 'libA' )
+{
+  .Librarian = '/usr/bin/ar'
+  .LibrarianOutput = '/tmp/build/a/libA.a'
+  .LibrarianAdditionalInputs = { 'libA-objs' }
+}
+ObjectList( 'libB-objs' )
+{
+  .Compiler = 'Compiler_CXX'
+  .CompilerOptions = '-c "%1" -o "%2"'
+  .CompilerOutputPath = '/tmp/build/b'
+  .CompilerOutputKeepBaseExtension = true
+  .CompilerInputFiles = { '/src/b.cpp' }
+}
+Library( 'libB' )
+{
+  .Librarian = '/usr/bin/ar'
+  .LibrarianOutput = '/tmp/build/b/libB.a'
+  .LibrarianAdditionalInputs = { 'libB-objs' }
+}
+ObjectList( 'app-objs' )
+{
+  .Compiler = 'Compiler_CXX'
+  .CompilerOptions = '-c "%1" -o "%2"'
+  .CompilerOutputPath = '/tmp/build/app'
+  .CompilerOutputKeepBaseExtension = true
+  .CompilerInputFiles = { '/src/main.cpp' }
+}
+Executable()
+{
+  .Linker = '/usr/bin/g++'
+  .LinkerOutput = '/tmp/build/mscore'
+  .Libraries = { 'app-objs' }
+  .Libraries2 = { 'libA', 'libB' }
+}
+Alias( 'all' )
+{
+  .Targets = { '/tmp/build/mscore' }
+}
+`
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    msvcExtraFiles:      []string{"/usr/bin/as", "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1plus"},
+    decoupleCompileLibs: true,
+    autogenCacheExe:     "/tmp/tools/autogen-cache",
+    shardCount:          2,
+    shardIndex:          1,
+    emitPhase3BFF:       true,
+  })
+  if err != nil {
+    t.Fatalf("rewrite failed: %v", err)
+  }
+  if res.wrappedAutogenExecs != 1 {
+    t.Fatalf("expected 1 wrapped .sh autogen exec, got %d", res.wrappedAutogenExecs)
+  }
+  updatedSh, err := os.ReadFile(shPath)
+  if err != nil {
+    t.Fatalf("read updated sh: %v", err)
+  }
+  if !strings.Contains(string(updatedSh), `"/tmp/tools/autogen-cache" /usr/bin/cmake -E cmake_autogen`) {
+    t.Fatalf("expected autogen-cache wrapper in .sh:\n%s", string(updatedSh))
+  }
+  st, err := os.Stat(shPath)
+  if err != nil || st.Mode().Perm()&0100 == 0 {
+    t.Fatalf("expected .sh executable bit preserved, mode=%v err=%v", st.Mode().Perm(), err)
+  }
+  if !strings.Contains(res.phase3BFFContent, "'/tmp/build/app/main.cpp.o'") {
+    t.Fatalf("expected .o path in Linux phase3 link BFF:\n%s", res.phase3BFFContent)
+  }
+  if !strings.Contains(res.bffContent, "'/usr/libexec/gcc/x86_64-linux-gnu/14/cc1plus'") {
+    t.Fatalf("expected GCC ExtraFiles injected into Compiler_CXX:\n%s", res.bffContent)
+  }
+}
+
+
 
 

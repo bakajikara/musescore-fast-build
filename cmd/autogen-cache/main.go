@@ -440,6 +440,8 @@ func isStaticSystemHeader(p string, qtRoot string) bool {
     "c:/program files/",
     "c:/program files (x86)/",
     "/usr/include/",
+    "/usr/lib/",
+    "/usr/local/include/",
   } {
     if strings.HasPrefix(norm, prefix) {
       return true

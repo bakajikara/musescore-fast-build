@@ -36,3 +36,23 @@ jobs:
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
       release_tag: nightly
+
+  linux:
+    name: Linux
+    needs: windows
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: musescore/MuseScore
+      ref: main
+      linux_x64: true
+      vtest: true
+      utest: true
+      nodes: "20"
+      coordinators: "8"
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      publish_release: true
+      release_tag: nightly
+      run_vtest: true
+      publish_vtest_pngs: true

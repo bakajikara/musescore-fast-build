@@ -1,0 +1,186 @@
+name: "Check: Visual Tests"
+run-name: "${{ format('VTest: {0}@{1} vs {2} ({3}n/K{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', inputs.reference_ref || 'nightly', inputs.nodes || '20', inputs.coordinators || '8') }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to test"
+        type: string
+        default: "main"
+        required: true
+      repository:
+        description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
+        type: string
+        default: ""
+        required: false
+      reference_ref:
+        description: "Reference ref to compare against (blank = nightly release PNG pack)"
+        type: string
+        default: ""
+        required: false
+      reference_repository:
+        description: "Reference repository (blank = musescore/MuseScore if reference_ref set)"
+        type: string
+        default: ""
+        required: false
+      nodes:
+        description: "Total Linux runners"
+        type: choice
+        default: "20"
+        options:
+          - "20"
+          - "16"
+          - "12"
+          - "10"
+          - "8"
+          - "6"
+          - "4"
+          - "2"
+          - "1"
+        required: false
+      coordinators:
+        description: "Number of sharded FASTBuild & vtest coordinators (K)"
+        type: choice
+        default: "8"
+        options:
+          - "8"
+          - "6"
+          - "5"
+          - "4"
+          - "3"
+          - "2"
+          - "1"
+        required: false
+      base_ref:
+        description: "Fallback cache base branch (blank = auto from Qt version)"
+        type: string
+        default: ""
+        required: false
+      qt_version:
+        description: "Override Qt version (blank = auto from build_linux.yml)"
+        type: string
+        default: ""
+        required: false
+      clean_cache:
+        description: "Skip restoring FASTBuild, qmlcachegen, and autogen caches"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  plan:
+    name: Resolve Reference
+    runs-on: ubuntu-24.04
+    outputs:
+      build_reference: ${{ steps.resolve.outputs.build_reference }}
+      ref_repo: ${{ steps.resolve.outputs.ref_repo }}
+      ref_name: ${{ steps.resolve.outputs.ref_name }}
+      compare_tag: ${{ steps.resolve.outputs.compare_tag }}
+      ref_artifact: ${{ steps.resolve.outputs.ref_artifact }}
+    steps:
+      - name: Check whether nightly reference PNG pack matches
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF_NAME: ${{ inputs.reference_ref }}
+          INPUT_REF_REPO: ${{ inputs.reference_repository }}
+        run: |
+          set -euo pipefail
+
+          REF_REPO="${INPUT_REF_REPO:-musescore/MuseScore}"
+          REF_NAME="${INPUT_REF_NAME:-}"
+          REF_ARTIFACT="vtest-ref-pngs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          if [ -z "$REF_NAME" ]; then
+            # Fast path: reuse pre-generated reference PNG pack from nightly release if present.
+            if gh release view nightly --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'vtest-reference-pngs.tar.gz'; then
+              echo "Using nightly pre-release vtest-reference-pngs.tar.gz directly."
+              {
+                echo "build_reference=false"
+                echo "ref_repo=${REF_REPO}"
+                echo "ref_name=main"
+                echo "compare_tag=nightly"
+                echo "ref_artifact="
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "nightly release has no vtest-reference-pngs.tar.gz yet; building main reference first."
+            REF_NAME="main"
+          else
+            # Check if nightly already matches the requested reference_ref commit SHA.
+            REF_SHA=$(gh api "repos/${REF_REPO}/commits/${REF_NAME}" --jq '.sha')
+            RR_SCRIPT=$(mktemp)
+            if gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/rolling_release.py?ref=${GITHUB_SHA}" --jq '.content' | base64 -d > "$RR_SCRIPT" 2>/dev/null; then
+              if python3 "$RR_SCRIPT" --mode check --repo "$GITHUB_REPOSITORY" --tag nightly --sha "$REF_SHA" --targets "vtest_pngs"; then
+                rm -f "$RR_SCRIPT"
+                echo "nightly vtest_pngs already matches ${REF_REPO}@${REF_NAME} (${REF_SHA:0:12}); skipping reference build."
+                {
+                  echo "build_reference=false"
+                  echo "ref_repo=${REF_REPO}"
+                  echo "ref_name=${REF_NAME}"
+                  echo "compare_tag=nightly"
+                  echo "ref_artifact="
+                } >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            rm -f "$RR_SCRIPT"
+          fi
+
+          {
+            echo "build_reference=true"
+            echo "ref_repo=${REF_REPO}"
+            echo "ref_name=${REF_NAME}"
+            echo "compare_tag="
+            echo "ref_artifact=${REF_ARTIFACT}"
+          } >> "$GITHUB_OUTPUT"
+
+  reference:
+    name: Reference PNGs
+    needs: plan
+    if: needs.plan.outputs.build_reference == 'true'
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: ${{ needs.plan.outputs.ref_repo }}
+      ref: ${{ needs.plan.outputs.ref_name }}
+      linux_x64: false
+      vtest: true
+      utest: false
+      run_vtest: true
+      upload_vtest_pngs_artifact: ${{ needs.plan.outputs.ref_artifact }}
+      nodes: ${{ inputs.nodes }}
+      coordinators: ${{ inputs.coordinators }}
+      base_ref: ${{ inputs.base_ref }}
+      qt_version: ${{ inputs.qt_version }}
+      clean_cache: ${{ inputs.clean_cache }}
+      upload_build_artifacts: false
+
+  vtest:
+    name: Visual Tests
+    needs:
+      - plan
+      - reference
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.reference.result == 'success' || needs.reference.result == 'skipped') }}
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      linux_x64: false
+      vtest: true
+      utest: false
+      run_vtest: true
+      vtest_compare_tag: ${{ needs.plan.outputs.compare_tag }}
+      vtest_reference_artifact: ${{ needs.plan.outputs.ref_artifact }}
+      nodes: ${{ inputs.nodes }}
+      coordinators: ${{ inputs.coordinators }}
+      base_ref: ${{ inputs.base_ref }}
+      qt_version: ${{ inputs.qt_version }}
+      clean_cache: ${{ inputs.clean_cache }}
+      upload_build_artifacts: false

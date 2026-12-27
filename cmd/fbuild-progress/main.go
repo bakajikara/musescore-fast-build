@@ -21,6 +21,7 @@ var (
   localObjRe   = regexp.MustCompile(`^\d+>\s*Obj:\s*(.+)$`)
   remoteObjRe  = regexp.MustCompile(`^->\s*Obj:\s*(.+?)\s+<REMOTE:\s*([^>]+)>\s*$`)
   libLineRe    = regexp.MustCompile(`^\d+>\s*Lib:\s*(.+)$`)
+  dllLineRe    = regexp.MustCompile(`^\d+>\s*DLL:\s*(.+)$`)
   exeLineRe    = regexp.MustCompile(`^\d+>\s*Exe:\s*(.+)$`)
   gotSuccessRe = regexp.MustCompile(`^Got Result:\s+.+\(Success\)\s*$`)
 )
@@ -29,6 +30,7 @@ type progressFormatter struct {
   totalObj    int
   totalLib    int
   stripPrefix string
+  usePosixSep bool
   seenObj     map[string]bool
   seenLib     map[string]bool
   objDone     int
@@ -36,14 +38,24 @@ type progressFormatter struct {
 }
 
 func newProgressFormatter(totalObj int, totalLib int, stripPrefix string) *progressFormatter {
-  prefix := strings.TrimRight(strings.ReplaceAll(stripPrefix, "/", `\`), `\`)
-  if prefix != "" {
-    prefix += `\`
+  usePosix := strings.HasPrefix(strings.TrimSpace(stripPrefix), "/")
+  var prefix string
+  if usePosix {
+    prefix = strings.TrimRight(strings.ReplaceAll(stripPrefix, `\`, "/"), "/")
+    if prefix != "" {
+      prefix += "/"
+    }
+  } else {
+    prefix = strings.TrimRight(strings.ReplaceAll(stripPrefix, "/", `\`), `\`)
+    if prefix != "" {
+      prefix += `\`
+    }
   }
   return &progressFormatter{
     totalObj:    totalObj,
     totalLib:    totalLib,
     stripPrefix: strings.ToLower(prefix),
+    usePosixSep: usePosix,
     seenObj:     make(map[string]bool),
     seenLib:     make(map[string]bool),
   }
@@ -54,7 +66,12 @@ func (f *progressFormatter) trimPath(raw string) string {
   if f.stripPrefix == "" {
     return trimmed
   }
-  normalized := strings.ReplaceAll(trimmed, "/", `\`)
+  var normalized string
+  if f.usePosixSep {
+    normalized = strings.ReplaceAll(trimmed, `\`, "/")
+  } else {
+    normalized = strings.ReplaceAll(trimmed, "/", `\`)
+  }
   if strings.HasPrefix(strings.ToLower(normalized), f.stripPrefix) {
     return normalized[len(f.stripPrefix):]
   }
@@ -123,6 +140,11 @@ func (f *progressFormatter) formatLine(line string) (string, bool) {
       f.libDone++
     }
     return fmt.Sprintf("%s %s", f.formatLibCounter(), f.trimPath(libPath)), true
+  }
+
+  if m := dllLineRe.FindStringSubmatch(clean); m != nil {
+    dllPath := strings.TrimSpace(m[1])
+    return fmt.Sprintf("[DLL] %s", f.trimPath(dllPath)), true
   }
 
   if m := exeLineRe.FindStringSubmatch(clean); m != nil {

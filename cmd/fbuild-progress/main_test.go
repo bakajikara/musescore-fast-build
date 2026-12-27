@@ -58,3 +58,36 @@ func TestProgressFormatterTracksUniqueObjectsAndLibs(t *testing.T) {
     }
   }
 }
+
+func TestProgressFormatterPreservesPosixPathsAndDLLs(t *testing.T) {
+  f := newProgressFormatter(2, 1, "/home/runner/work/repo/build.release")
+
+  cases := []struct {
+    in   string
+    want string
+  }{
+    {
+      in:   "1> Obj: /home/runner/work/repo/build.release/src/engraving/score.cpp.o",
+      want: "[1/2 (50%)] Obj: src/engraving/score.cpp.o",
+    },
+    {
+      in:   "-> Obj: /home/runner/work/repo/build.release/src/notation/view.cpp.o <REMOTE: 100.64.0.9>",
+      want: "[2/2 (100%)] Remote (100.64.0.9): src/notation/view.cpp.o",
+    },
+    {
+      in:   "1> Lib: /home/runner/work/repo/build.release/src/engraving/libengraving.a",
+      want: "[Lib 1/1] src/engraving/libengraving.a",
+    },
+    {
+      in:   "1> DLL: /home/runner/work/repo/build.release/src/libfoo.so",
+      want: "[DLL] src/libfoo.so",
+    },
+  }
+
+  for _, tc := range cases {
+    got, ok := f.formatLine(tc.in)
+    if !ok || got != tc.want {
+      t.Fatalf("formatLine(%q) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
+    }
+  }
+}

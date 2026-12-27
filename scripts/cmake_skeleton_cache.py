@@ -18,8 +18,11 @@ SKIP_TOP_DIRS = {
     ".git",
     "build.release",
     "build.release.prev",
+    "build.debug",
+    "build.debug.prev",
     "build.install",
     "build.artifacts",
+    "MuseScore",
     "out",
     "dev-docs",
 }
@@ -51,6 +54,7 @@ PATCHABLE_EXTS = {
     ".manifest",
     ".pc",
     ".bat",
+    ".sh",
 }
 
 
@@ -64,6 +68,10 @@ def _is_config_file(rel_posix: str, filename: str) -> bool:
         "ninja_build.sh",
         "buildscripts/ci/windows/build.bat",
         "buildscripts/ci/windows/setup.bat",
+        "buildscripts/ci/linux/setup.sh",
+        "buildscripts/ci/linux/build.sh",
+        "buildscripts/ci/linux/build_utest.sh",
+        "buildscripts/ci/vtests/build_and_pack.sh",
     ):
         return True
     for suffix in CONFIG_SUFFIXES:
@@ -148,6 +156,11 @@ def _safe_extract_tar(tar_path: str, dest_dir: str) -> None:
                 continue
             with src, open(target, "wb") as out_fh:
                 shutil.copyfileobj(src, out_fh, length=262144)
+            if os.name != "nt" and member.mode:
+                try:
+                    os.chmod(target, member.mode & 0o777)
+                except OSError:
+                    pass
 
 
 def _should_skip_build_dir(rel_dir: str, dirname: str) -> bool:

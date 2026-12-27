@@ -35,6 +35,16 @@ def detect_cpu_model() -> str:
                     return value.strip()
         except OSError:
             pass
+    elif os.path.isfile("/proc/cpuinfo"):
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name") and ":" in line:
+                        model = line.split(":", 1)[1].strip()
+                        if model:
+                            return model
+        except OSError:
+            pass
     proc = platform.processor().strip()
     if proc:
         return proc

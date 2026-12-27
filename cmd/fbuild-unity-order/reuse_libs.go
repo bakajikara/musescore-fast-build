@@ -367,8 +367,8 @@ func buildReusePlan(
           rejectReason = r
           break
         }
-      } else if strings.HasSuffix(strings.ToLower(inp), ".obj") {
-        // Direct .obj input not tied to a known ObjectList stays un-reused for safety.
+      } else if hasObjectExt(inp) {
+        // Direct object input not tied to a known ObjectList stays un-reused for safety.
         rejectReason = "directObjInput"
         break
       }
@@ -723,9 +723,11 @@ func diffGeneratedBuildFiles(
     ".lib": true,
     ".a":   true,
     ".pdb": true,
-    ".exe": true,
-    ".dll": true,
-    ".qm":  true,
+    ".exe":   true,
+    ".dll":   true,
+    ".so":    true,
+    ".dylib": true,
+    ".qm":    true,
     ".fdb": true,
     ".log": true,
   }
@@ -941,10 +943,17 @@ var (
   fbuildDummyOutRe  = regexp.MustCompile(`(?i)cc-[0-9a-f]+\.fbuild-cc-out`)
 )
 
+func isWrapperScriptName(lowName string) bool {
+  if lowName == "clean.bat" || lowName == "clean.sh" {
+    return false
+  }
+  return strings.HasSuffix(lowName, ".bat") || strings.HasSuffix(lowName, ".cmd") || strings.HasSuffix(lowName, ".sh")
+}
+
 func collectChangedBatchFiles(curBuildDir string, changedGenRel map[string]bool) []changedBatFile {
   hasBat := false
   for relLow := range changedGenRel {
-    if strings.HasSuffix(relLow, ".bat") || strings.HasSuffix(relLow, ".cmd") {
+    if isWrapperScriptName(pathBase(relLow)) {
       hasBat = true
       break
     }
@@ -971,10 +980,7 @@ func collectChangedBatchFiles(curBuildDir string, changedGenRel map[string]bool)
       return nil
     }
     lowName := strings.ToLower(name)
-    if lowName == "clean.bat" {
-      return nil
-    }
-    if !strings.HasSuffix(lowName, ".bat") && !strings.HasSuffix(lowName, ".cmd") {
+    if !isWrapperScriptName(lowName) {
       return nil
     }
     rel, err := filepath.Rel(absCur, walkPath)
@@ -1019,10 +1025,7 @@ func isEquivalentBatchInPrev(
           continue
         }
         lowName := strings.ToLower(ent.Name())
-        if lowName == "clean.bat" {
-          continue
-        }
-        if !strings.HasSuffix(lowName, ".bat") && !strings.HasSuffix(lowName, ".cmd") {
+        if !isWrapperScriptName(lowName) {
           continue
         }
         raw, err := os.ReadFile(filepath.Join(prevDir, ent.Name()))
@@ -1250,7 +1253,7 @@ func computeTaintedHeaders(
             return filepath.SkipDir
           }
         }
-        if name == ".git" || name == "CMakeFiles" || name == "dev-docs" || strings.HasPrefix(name, "build.release.") {
+        if name == ".git" || name == "CMakeFiles" || name == "dev-docs" || strings.HasPrefix(name, "build.release.") || strings.HasPrefix(name, "build.debug.") {
           return filepath.SkipDir
         }
         return nil
