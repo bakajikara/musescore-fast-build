@@ -1443,7 +1443,7 @@ func TestRewriteBFFPrioritizesTestingEnvironmentBeforeSuiteEnvironment(t *testin
   }
 }
 
-func TestRewriteBFFShardingPinsHeaviestLibraryToPrimary(t *testing.T) {
+func TestRewriteBFFShardingSeparatesHeaviestLibraryFromPrimaryNonLibLoad(t *testing.T) {
   tmpDir := t.TempDir()
 
   input := strings.Join([]string{
@@ -1493,24 +1493,18 @@ func TestRewriteBFFShardingPinsHeaviestLibraryToPrimary(t *testing.T) {
     "",
   }, "\n")
 
-  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+  res2, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
     decoupleCompileLibs: true,
     shardCount:          3,
-    shardIndex:          1,
-    shardWeights:        []float64{12.0, 10.0, 10.0},
+    shardIndex:          2,
+    shardWeights:        []float64{10.0, 10.0, 10.0},
   })
   if err != nil {
     t.Fatalf("rewriteBFFWithOptions failed: %v", err)
   }
 
-  hasEngraving := false
-  for _, lib := range res.shardLibs {
-    if lib == "engraving" {
-      hasEngraving = true
-    }
-  }
-  if !hasEngraving {
-    t.Fatalf("expected heaviest library 'engraving' to be pinned to Primary shard, got shardLibs=%v", res.shardLibs)
+  if len(res2.shardLibs) != 1 || res2.shardLibs[0] != "engraving" {
+    t.Fatalf("expected heaviest library 'engraving' to run alone on Shard 2, got shardLibs=%v", res2.shardLibs)
   }
 }
 
@@ -1518,8 +1512,8 @@ func TestRewriteBFFShardingWeightsUnityByOriginalSourceCount(t *testing.T) {
   tmpDir := t.TempDir()
   unityDir := filepath.ToSlash(filepath.Join(tmpDir, "unity"))
 
-  // engraving has only 1 materialized Unity TU, but it bundles 8 C++ sources,
-  // so it must outweigh non-unity libC (4 C sources) and be pinned to Primary.
+  // engraving has only 1 materialized Unity TU, but it bundles 8 C++ sources (weight 17),
+  // so LPT must isolate engraving alone on Shard 1 rather than bundling it with thirdparty or other.
   input := strings.Join([]string{
     "  Unity( 'engraving_unity' )",
     "  {",
@@ -1570,22 +1564,16 @@ func TestRewriteBFFShardingWeightsUnityByOriginalSourceCount(t *testing.T) {
 
   res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
     decoupleCompileLibs: true,
-    shardCount:          3,
+    shardCount:          2,
     shardIndex:          1,
-    shardWeights:        []float64{10.0, 10.0, 10.0},
+    shardWeights:        []float64{10.0, 10.0},
   })
   if err != nil {
     t.Fatalf("rewriteBFFWithOptions failed: %v", err)
   }
 
-  hasEngraving := false
-  for _, lib := range res.shardLibs {
-    if lib == "engraving" {
-      hasEngraving = true
-    }
-  }
-  if !hasEngraving {
-    t.Fatalf("expected Unity library 'engraving' to outweigh non-unity 'thirdparty' and stay on Primary, got shardLibs=%v", res.shardLibs)
+  if len(res.shardLibs) != 1 || res.shardLibs[0] != "engraving" {
+    t.Fatalf("expected Unity library 'engraving' alone on Shard 1 (outweighing thirdparty+other), got shardLibs=%v", res.shardLibs)
   }
 }
 

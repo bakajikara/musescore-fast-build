@@ -2069,8 +2069,9 @@ func buildShardPlan(
   loads := make([]float64, shardCount)
   if nonLibObjCount > 0 {
     // Primary runs non-library OBJECT targets (app sources, Qt QML *_init / *_resources_*);
-    // with autogen and qmlcachegen cached, 0.5x keeps Primary balanced while leaving room for heavy libs.
-    loads[0] = float64(nonLibObjCount) * 0.5
+    // weighting at 1.0x lets LPT place the single largest Unity library (engraving) on its own
+    // fast Secondary shard so both finish concurrently in ~22-25s (with zstd shard upload ~2s).
+    loads[0] = float64(nonLibObjCount) * 1.0
   }
 
   ownerShard := make(map[string]int, len(libOrder))
@@ -2101,17 +2102,7 @@ func buildShardPlan(
     return shardable[i].name < shardable[j].name
   })
 
-  startIdx := 0
-  if shardCount > 1 && len(shardable) >= shardCount {
-    // Pin the single heaviest library (e.g. libengraving.a, ~800 MiB) to Primary:
-    // Primary has the fastest CPU and pays zero archive compression or network upload cost.
-    heaviest := shardable[0]
-    loads[0] += float64(heaviest.weight)
-    ownerShard[heaviest.name] = 1
-    startIdx = 1
-  }
-
-  for _, item := range shardable[startIdx:] {
+  for _, item := range shardable {
     bestShard := 0
     bestRatio := (loads[0] + float64(item.weight)) / capacities[0]
     for s := 1; s < shardCount; s++ {
