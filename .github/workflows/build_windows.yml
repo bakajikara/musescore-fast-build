@@ -1390,7 +1390,7 @@ jobs:
 
           :BUILD_SINGLE
           IF "%DIST_ENABLED%"=="true" (
-            start /B "" python3 "%RUNNER_TEMP%\shard_sync.py" ^
+            start "" /B /D "%REPO_ROOT%" python3 "%RUNNER_TEMP%\shard_sync.py" ^
               --mode receive ^
               --port %CONTROL_PORT% ^
               --expected-shards 0 ^
@@ -1417,7 +1417,7 @@ jobs:
           SET LIBS_DONE=%RUNNER_TEMP%\shard-libs.done
           SET CACHE_DONE=%RUNNER_TEMP%\shard-cache.done
 
-          start /B "" python3 "%RUNNER_TEMP%\shard_sync.py" ^
+          start "" /B /D "%REPO_ROOT%" python3 "%RUNNER_TEMP%\shard_sync.py" ^
             --mode receive ^
             --port %CONTROL_PORT% ^
             --expected-shards %EXPECTED_SECONDARIES% ^
