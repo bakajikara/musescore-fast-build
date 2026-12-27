@@ -1370,6 +1370,79 @@ ObjectList( 'qml-objs' )
   }
 }
 
+func TestRewriteBFFPrioritizesTestingEnvironmentBeforeSuiteEnvironment(t *testing.T) {
+  tmpDir := t.TempDir()
+  input := strings.Join([]string{
+    "  Settings {}",
+    "  ObjectList( 'libA_objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '-c \"%1\" -o \"%2\"'",
+    "    .CompilerOutputPath = '/b/libA'",
+    "    .CompilerInputFiles = { '/src/a.cpp' }",
+    "  }",
+    "  Library( 'libA' )",
+    "  {",
+    "    .LibrarianOutput = '/b/libA/libA.a'",
+    "    .LibrarianAdditionalInputs = { 'libA_objs' }",
+    "  }",
+    "  ObjectList( 'braille_suite_objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '-c \"%1\" -o \"%2\"'",
+    "    .CompilerOutputPath = '/b/braille'",
+    "    .CompilerInputFiles = { '/src/braille/tests/environment.cpp', '/src/braille/tests/braille_tests.cpp' }",
+    "  }",
+    "  ObjectList( 'braille_testing_objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '-c \"%1\" -o \"%2\"'",
+    "    .CompilerOutputPath = '/b/braille/testing'",
+    "    .CompilerInputFiles = { '/src/muse/framework/testing/gmain.cpp', '/src/muse/framework/testing/environment.cpp' }",
+    "  }",
+    "  Executable()",
+    "  {",
+    "    .Linker = '/usr/bin/g++'",
+    "    .LinkerOutput = '/b/braille/braille_tests'",
+    "    .Libraries = { 'braille_suite_objs', 'braille_testing_objs' }",
+    "    .Libraries2 = { 'libA' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'libA', '/b/braille/braille_tests' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    decoupleCompileLibs: true,
+    shardCount:          2,
+    shardIndex:          1,
+    shardWeights:        []float64{10.0, 10.0},
+    emitPhase3BFF:       true,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  exeStart := strings.Index(res.bffContent, "Executable()")
+  if exeStart < 0 {
+    t.Fatalf("missing Executable block")
+  }
+  exeSection := res.bffContent[exeStart:]
+  idxTesting := strings.Index(exeSection, "'braille_testing_objs'")
+  idxSuite := strings.Index(exeSection, "'braille_suite_objs'")
+  if idxTesting < 0 || idxSuite < 0 || idxTesting >= idxSuite {
+    t.Fatalf("expected braille_testing_objs before braille_suite_objs in Executable.Libraries:\n%s", exeSection)
+  }
+
+  p3Testing := strings.Index(res.phase3BFFContent, "/b/braille/testing/environment.o")
+  p3Suite := strings.Index(res.phase3BFFContent, "/b/braille/environment.o")
+  if p3Testing < 0 || p3Suite < 0 || p3Testing >= p3Suite {
+    t.Fatalf("expected testing/environment.o before suite environment.o in phase3 BFF:\n%s", res.phase3BFFContent)
+  }
+}
+
 
 
 

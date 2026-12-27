@@ -360,9 +360,16 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
 
   // Write each unity source file in the exact UnityInputFiles order emitted by CMake.
   expandedByName := make(map[string][]string, len(unities))
+  unityHasTestEnv := make(map[string]bool)
   writtenCount := 0
   isolatedVolatile := 0
   for name, spec := range unities {
+    for _, f := range spec.inputFiles {
+      if isTestingEnvironmentPath(f) {
+        unityHasTestEnv[name] = true
+        break
+      }
+    }
     expanded, wrote, isolated, err := materializeUnity(spec, bffDir)
     if err != nil {
       return rewriteResult{}, fmt.Errorf("materialize Unity(%s): %w", name, err)
@@ -379,6 +386,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   objListCount := 0
   objOwner := make(map[string]string)
   objFilesByList := make(map[string][]string)
+  objListHasTestEnv := make(map[string]bool)
 
   for i := 0; i < len(stripped); {
     m := objListStartRe.FindStringSubmatch(stripped[i])
@@ -394,12 +402,24 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       return rewriteResult{}, fmt.Errorf("ObjectList(%s) at line %d: %w", objListName, i+1, err)
     }
 
-    rewritten, changed, err := rewriteObjectListBlock(stripped[i:blockEnd+1], expandedByName)
+    origBlock := stripped[i : blockEnd+1]
+    hasTestEnv := objectListUsesTestEnvUnity(origBlock, unityHasTestEnv)
+
+    rewritten, changed, err := rewriteObjectListBlock(origBlock, expandedByName)
     if err != nil {
       return rewriteResult{}, err
     }
     if changed {
       objListCount++
+    }
+
+    var fileHasTestEnv bool
+    rewritten, fileHasTestEnv, err = prioritizeTestEnvInObjectList(rewritten)
+    if err != nil {
+      return rewriteResult{}, err
+    }
+    if hasTestEnv || fileHasTestEnv {
+      objListHasTestEnv[objListName] = true
     }
 
     recordOwnedObjects(objListName, rewritten, objOwner, objFilesByList)
@@ -570,16 +590,27 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       continue
     }
 
-    if opts.decoupleCompileLibs && shardCount == 1 && (dllStartRe.MatchString(afterPass2[i]) || exeStartRe.MatchString(afterPass2[i])) {
+    if dllStartRe.MatchString(afterPass2[i]) || exeStartRe.MatchString(afterPass2[i]) {
+      isExe := exeStartRe.MatchString(afterPass2[i])
       blockEnd, err := findBlockEnd(afterPass2, i+1)
       if err != nil {
         return rewriteResult{}, fmt.Errorf("Linker node at line %d: %w", i+1, err)
       }
-      rewritten, decoupled, err := decoupleObjectListPreBuildDeps(afterPass2[i:blockEnd+1], i, graph)
-      if err != nil {
-        return rewriteResult{}, err
+      rewritten := afterPass2[i : blockEnd+1]
+      if isExe && len(objListHasTestEnv) > 0 {
+        rewritten, err = prioritizeTestEnvInExecutable(rewritten, objListHasTestEnv)
+        if err != nil {
+          return rewriteResult{}, err
+        }
       }
-      decoupledDeps += decoupled
+      if opts.decoupleCompileLibs && shardCount == 1 {
+        var decoupled int
+        rewritten, decoupled, err = decoupleObjectListPreBuildDeps(rewritten, i, graph)
+        if err != nil {
+          return rewriteResult{}, err
+        }
+        decoupledDeps += decoupled
+      }
       output = append(output, rewritten...)
       i = blockEnd + 1
       continue
@@ -1093,6 +1124,83 @@ func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, int, error
 func isQrcGeneratedSource(srcPath string) bool {
   base := strings.ToLower(pathBase(srcPath))
   return strings.HasPrefix(base, "qrc_") && strings.HasSuffix(base, ".cpp")
+}
+
+// isTestingEnvironmentPath matches MuseScore's global testing Environment registry
+// translation unit so it is linked before suite-level static SuiteEnvironment objects.
+func isTestingEnvironmentPath(p string) bool {
+  norm := strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+  for _, suffix := range []string{
+    "/framework/testing/environment.cpp",
+    "/framework/testing/environment.cpp.o",
+    "/framework/testing/environment.cpp.obj",
+  } {
+    if strings.HasSuffix(norm, suffix) {
+      return true
+    }
+  }
+  return norm == "framework/testing/environment.cpp"
+}
+
+func objectListUsesTestEnvUnity(blockLines []string, unityHasTestEnv map[string]bool) bool {
+  if len(unityHasTestEnv) == 0 {
+    return false
+  }
+  unities, err := parseArrayPropFromBlock(blockLines, "CompilerInputUnity")
+  if err != nil {
+    return false
+  }
+  for _, name := range unities {
+    if unityHasTestEnv[name] {
+      return true
+    }
+  }
+  return false
+}
+
+func prioritizeMatchingArrayProp(blockLines []string, propName string, match func(string) bool) ([]string, bool, error) {
+  for i := 0; i < len(blockLines); {
+    am := assignArrRe.FindStringSubmatch(blockLines[i])
+    if am == nil || am[2] != propName {
+      i++
+      continue
+    }
+    items, endIdx, err := parseArray(blockLines, i)
+    if err != nil {
+      return nil, false, fmt.Errorf("parse .%s: %w", propName, err)
+    }
+    var front []string
+    var rest []string
+    for _, item := range items {
+      if match(item) {
+        front = append(front, item)
+      } else {
+        rest = append(rest, item)
+      }
+    }
+    if len(front) == 0 {
+      return blockLines, false, nil
+    }
+    reordered := append(front, rest...)
+    arrayLines := formatBFFArray(am[1], propName, reordered)
+    out := make([]string, 0, len(blockLines))
+    out = append(out, blockLines[:i]...)
+    out = append(out, arrayLines...)
+    out = append(out, blockLines[endIdx+1:]...)
+    return out, true, nil
+  }
+  return blockLines, false, nil
+}
+
+func prioritizeTestEnvInObjectList(blockLines []string) ([]string, bool, error) {
+  return prioritizeMatchingArrayProp(blockLines, "CompilerInputFiles", isTestingEnvironmentPath)
+}
+
+func prioritizeTestEnvInExecutable(blockLines []string, objListHasTestEnv map[string]bool) ([]string, error) {
+  out, _, err := prioritizeMatchingArrayProp(blockLines, "Libraries", func(item string) bool {
+    return objListHasTestEnv[item] || isTestingEnvironmentPath(item)
+  })
+  return out, err
 }
 
 func sourceUsesVolatileMacro(srcPath string, bffDir string) bool {

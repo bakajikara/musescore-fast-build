@@ -329,6 +329,34 @@ def start_test_server(
     vtest_out_dir: str = "",
 ) -> ReusableThreadingHTTPServer:
     """Start the HTTP work-queue and artifact server on Primary."""
+    zstd_exe = shutil.which("zstd") or ""
+    zst_dir = tempfile.mkdtemp(prefix="dist-test-zst-") if zstd_exe else ""
+    zst_lock_guard = threading.Lock()
+    zst_file_locks: dict[str, threading.Lock] = {}
+
+    def get_zstd_path(file_path: str) -> str:
+        digest = hashlib.sha256(file_path.encode("utf-8")).hexdigest()[:16]
+        zst_path = os.path.join(zst_dir, f"{digest}.zst")
+        with zst_lock_guard:
+            flock = zst_file_locks.setdefault(file_path, threading.Lock())
+        with flock:
+            if os.path.isfile(zst_path):
+                return zst_path
+            tmp_zst = f"{zst_path}.part.{threading.get_ident()}"
+            res = subprocess.run(
+                [zstd_exe, "-1", "-T0", "-f", "-q", file_path, "-o", tmp_zst],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and os.path.isfile(tmp_zst):
+                os.replace(tmp_zst, zst_path)
+                return zst_path
+            if os.path.exists(tmp_zst):
+                try:
+                    os.remove(tmp_zst)
+                except OSError:
+                    pass
+            return ""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -342,20 +370,29 @@ def start_test_server(
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, file_path: str) -> None:
+        def _send_file(self, file_path: str, compress_zstd: bool = False) -> None:
             if state.done_event.is_set():
                 self._send_json(410, {"done": True})
                 return
             if not file_path or not os.path.isfile(file_path):
                 self._send_json(404, {"error": "file not found"})
                 return
-            size = os.path.getsize(file_path)
+            send_path = file_path
+            encoding = ""
+            if compress_zstd and zstd_exe and zst_dir:
+                compressed = get_zstd_path(file_path)
+                if compressed:
+                    send_path = compressed
+                    encoding = "zstd"
+            size = os.path.getsize(send_path)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(size))
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
             self.send_header("Connection", "close")
             self.end_headers()
-            with open(file_path, "rb") as fh:
+            with open(send_path, "rb") as fh:
                 while True:
                     chunk = fh.read(1024 * 1024)
                     if not chunk:
@@ -386,7 +423,8 @@ def start_test_server(
                 except ValueError as exc:
                     self._send_json(403, {"error": str(exc)})
                     return
-                self._send_file(full_path)
+                want_zstd = (params.get("compress") or [""])[0] == "zstd"
+                self._send_file(full_path, compress_zstd=want_zstd)
                 return
 
             if parsed.path == "/appimage":
@@ -480,6 +518,7 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
     """Download a binary file from Primary over HTTP atomically."""
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
     tmp_path = f"{dest_path}.part.{os.getpid()}.{threading.get_ident()}"
+    zst_tmp = f"{tmp_path}.zst"
     conn = http.client.HTTPConnection(host, port, timeout=180.0)
     try:
         conn.request("GET", path, headers={"Connection": "close"})
@@ -488,8 +527,10 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
             raise RuntimeError(f"GET {path} failed with HTTP {resp.status}")
         length_header = resp.getheader("Content-Length")
         expected_len = int(length_header) if length_header and length_header.isdigit() else -1
+        encoding = (resp.getheader("Content-Encoding") or "").strip().lower()
+        dl_target = zst_tmp if encoding == "zstd" else tmp_path
         written = 0
-        with open(tmp_path, "wb") as out_fh:
+        with open(dl_target, "wb") as out_fh:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -498,15 +539,28 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
                 written += len(chunk)
         if expected_len >= 0 and written != expected_len:
             raise http.client.IncompleteRead(b"", max(0, expected_len - written))
+        if encoding == "zstd":
+            zstd_exe = shutil.which("zstd")
+            if not zstd_exe:
+                raise RuntimeError("zstd binary required to decompress response")
+            res = subprocess.run(
+                [zstd_exe, "-d", "-f", "-q", zst_tmp, "-o", tmp_path],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"zstd decompress failed: {res.stderr.strip()}")
+            os.remove(zst_tmp)
         if make_exec:
             os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, dest_path)
     except BaseException:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        for leftover in (tmp_path, zst_tmp):
+            if os.path.exists(leftover):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
         raise
     finally:
         conn.close()
@@ -606,7 +660,10 @@ def _run_utest_worker_pool(
         with dl_lock:
             if binary_rel in downloaded and os.path.isfile(full_path):
                 return full_path
-            q = urllib.parse.urlencode({"path": binary_rel})
+            params = {"path": binary_rel}
+            if shutil.which("zstd"):
+                params["compress"] = "zstd"
+            q = urllib.parse.urlencode(params)
             _download_to_file(host, port, f"/file?{q}", full_path, make_exec=True)
             downloaded.add(binary_rel)
             return full_path
