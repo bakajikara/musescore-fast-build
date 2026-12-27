@@ -620,7 +620,7 @@ jobs:
           set -euo pipefail
 
           # Fetch CI repo scripts via tarball instead of actions/checkout.
-          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 30 --speed-limit 1024)
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 10240 --max-time 60)
           CI_FETCHED="false"
           for attempt in 1 2 3; do
             rm -rf _ci
@@ -705,7 +705,7 @@ jobs:
           mkdir -p "$FBUILD_DIR"
           mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
-          curl -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 1024 \
+          curl -fsSL --connect-timeout 15 --speed-time 20 --speed-limit 10240 --max-time 60 \
             --retry 3 --retry-delay 2 \
             -o "${TEMP_POSIX}/fastbuild.zip" \
             "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
@@ -895,7 +895,7 @@ jobs:
           ) | sha256sum | cut -c1-16)
 
           TAR_EXE="/c/Windows/System32/tar.exe"
-          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 30 --speed-limit 1024)
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 10240 --max-time 60)
           download_tarball() {
             local repo="$1"
             local sha="$2"
@@ -974,6 +974,10 @@ jobs:
             if [ -f "${TOOLS_POSIX}/tools.hash" ]; then
               CACHED_HASH=$(tr -d '\r\n' < "${TOOLS_POSIX}/tools.hash")
             fi
+            CACHED_FB_VER=""
+            if [ -f "${TOOLS_POSIX}/fastbuild.version" ]; then
+              CACHED_FB_VER=$(tr -d '\r\n' < "${TOOLS_POSIX}/fastbuild.version")
+            fi
             FBUILD_EXE=$(find "${TOOLS_POSIX}/fastbuild" -iname "FBuild.exe" -print -quit 2>/dev/null || true)
             LAUNCHER_EXE="${TOOLS_POSIX}/portableappslauncher/Launcher/PortableApps.comLauncherGenerator.exe"
 
@@ -994,7 +998,7 @@ jobs:
             fi
 
             PID_FB=""
-            if [ -z "$FBUILD_EXE" ] || [ "$CACHED_HASH" != "$TOOLS_HASH" ]; then
+            if [ -z "$FBUILD_EXE" ] || [ "$CACHED_FB_VER" != "$FASTBUILD_VERSION" ]; then
               echo "Downloading FASTBuild v${FASTBUILD_VERSION}..."
               (
                 set -euo pipefail
@@ -1004,6 +1008,7 @@ jobs:
                   -o "${TEMP_POSIX}/fastbuild.zip" \
                   "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
                 7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "${TOOLS_POSIX}/fastbuild")" >/dev/null
+                printf '%s\n' "$FASTBUILD_VERSION" > "${TOOLS_POSIX}/fastbuild.version"
               ) &
               PID_FB=$!
             fi

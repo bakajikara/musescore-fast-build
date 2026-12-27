@@ -67,6 +67,8 @@ type rewriteResult struct {
   lreleasePending      []lreleasePending
   totalObjects         int
   totalLibraries       int
+  activeObjects        int
+  activeLibraries      int
   shardLibs            []string
   shardLibOutputs      []string
   stubbedRemoteLibs    int
@@ -198,9 +200,15 @@ func main() {
   }
 
   if *statsOutPath != "" {
+    objs := res.activeObjects
+    libs := res.activeLibraries
+    if objs == 0 && libs == 0 {
+      objs = res.totalObjects
+      libs = res.totalLibraries
+    }
     stBytes, err := json.Marshal(buildStats{
-      Objects:   res.totalObjects,
-      Libraries: res.totalLibraries,
+      Objects:   objs,
+      Libraries: libs,
     })
     if err != nil {
       fmt.Fprintf(os.Stderr, "fbuild-unity-order: marshal stats: %v\n", err)
@@ -715,6 +723,12 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     }
   }
 
+  rootTarget := "all"
+  if shardCount > 1 {
+    rootTarget = fmt.Sprintf("shard_%d", shardIndex)
+  }
+  activeObjects, activeLibraries := computeReachableBuildStats(output, rootTarget, objFilesByList)
+
   return rewriteResult{
     bffContent:           strings.Join(output, "\n"),
     phase3BFFContent:     phase3BFFContent,
@@ -737,6 +751,8 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     lreleasePending:      lreleasePendingList,
     totalObjects:         len(objOwner),
     totalLibraries:       totalLibraries,
+    activeObjects:        activeObjects,
+    activeLibraries:      activeLibraries,
     shardLibs:            plan.ownLibs,
     shardLibOutputs:      plan.ownLibOutputs,
     stubbedRemoteLibs:    stubbedRemoteLibs,
@@ -748,6 +764,145 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     reuseWholeHdrs:       reuse.changedWholeHdrs,
     reuseRejects:         reuse.rejectSummary,
   }, nil
+}
+
+func computeReachableBuildStats(
+  outputLines []string,
+  rootTarget string,
+  objFilesByList map[string][]string,
+) (int, int) {
+  activeObjLists := make(map[string]bool)
+  activeLibs := make(map[string]bool)
+  depsByNode := make(map[string][]string)
+
+  for i := 0; i < len(outputLines); {
+    line := outputLines[i]
+    if om := objListStartRe.FindStringSubmatch(line); om != nil {
+      name := om[2]
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        break
+      }
+      activeObjLists[name] = true
+      if deps, err := parseArrayPropFromBlock(outputLines[i:blockEnd+1], "PreBuildDependencies"); err == nil {
+        depsByNode[name] = append(depsByNode[name], deps...)
+      }
+      i = blockEnd + 1
+      continue
+    }
+    if lm := libraryStartRe.FindStringSubmatch(line); lm != nil {
+      name := lm[2]
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        break
+      }
+      activeLibs[name] = true
+      block := outputLines[i : blockEnd+1]
+      for _, prop := range []string{"LibrarianAdditionalInputs", "PreBuildDependencies"} {
+        if deps, err := parseArrayPropFromBlock(block, prop); err == nil {
+          depsByNode[name] = append(depsByNode[name], deps...)
+        }
+      }
+      i = blockEnd + 1
+      continue
+    }
+    if dm := dllStartRe.FindStringSubmatch(line); dm != nil {
+      name := dm[2]
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        break
+      }
+      if name != "" {
+        block := outputLines[i : blockEnd+1]
+        for _, prop := range []string{"Libraries", "Libraries2", "LinkerAdditionalInputs", "PreBuildDependencies"} {
+          if deps, err := parseArrayPropFromBlock(block, prop); err == nil {
+            depsByNode[name] = append(depsByNode[name], deps...)
+          }
+        }
+      }
+      i = blockEnd + 1
+      continue
+    }
+    if em := exeStartRe.FindStringSubmatch(line); em != nil {
+      name := em[2]
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        break
+      }
+      if name != "" {
+        block := outputLines[i : blockEnd+1]
+        for _, prop := range []string{"Libraries", "Libraries2", "LinkerAdditionalInputs", "PreBuildDependencies"} {
+          if deps, err := parseArrayPropFromBlock(block, prop); err == nil {
+            depsByNode[name] = append(depsByNode[name], deps...)
+          }
+        }
+      }
+      i = blockEnd + 1
+      continue
+    }
+    if xm := execStartRe.FindStringSubmatch(line); xm != nil {
+      name := xm[2]
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        break
+      }
+      if name != "" {
+        block := outputLines[i : blockEnd+1]
+        for _, prop := range []string{"ExecInput", "PreBuildDependencies"} {
+          if deps, err := parseArrayPropFromBlock(block, prop); err == nil {
+            depsByNode[name] = append(depsByNode[name], deps...)
+          }
+        }
+        if singleInp := parseStringPropFromBlock(block, "ExecInput"); singleInp != "" {
+          depsByNode[name] = append(depsByNode[name], singleInp)
+        }
+      }
+      i = blockEnd + 1
+      continue
+    }
+    if am := aliasStartRe.FindStringSubmatch(line); am != nil {
+      name := am[2]
+      blockEnd, err := findBlockEnd(outputLines, i+1)
+      if err != nil {
+        break
+      }
+      if targets, err := parseAliasTargetsFromBlock(outputLines[i : blockEnd+1]); err == nil {
+        depsByNode[name] = append(depsByNode[name], targets...)
+      }
+      i = blockEnd + 1
+      continue
+    }
+    i++
+  }
+
+  if _, exists := depsByNode[rootTarget]; !exists && !activeObjLists[rootTarget] && !activeLibs[rootTarget] {
+    return 0, 0
+  }
+
+  visited := make(map[string]bool)
+  queue := []string{rootTarget}
+  visited[rootTarget] = true
+  objCount := 0
+  libCount := 0
+
+  for len(queue) > 0 {
+    cur := queue[0]
+    queue = queue[1:]
+    if activeObjLists[cur] {
+      objCount += len(objFilesByList[cur])
+    }
+    if activeLibs[cur] {
+      libCount++
+    }
+    for _, dep := range depsByNode[cur] {
+      if !visited[dep] {
+        visited[dep] = true
+        queue = append(queue, dep)
+      }
+    }
+  }
+
+  return objCount, libCount
 }
 
 func findBlockEnd(lines []string, openSearchStart int) (int, error) {

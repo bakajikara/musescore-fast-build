@@ -359,6 +359,77 @@ func TestReuseBatchEquivalenceForQmlTypeRegistrar(t *testing.T) {
   }
 }
 
+func TestActiveStatsExcludeReusedTargets(t *testing.T) {
+  root := t.TempDir()
+  curDir := filepath.Join(root, "build.release")
+  prevDir := filepath.Join(root, "build.release.prev")
+
+  cleanCpp := filepath.Join(root, "src", "clean", "clean.cpp")
+  dirtyCpp := filepath.Join(root, "src", "dirty", "dirty.cpp")
+  writeTestFile(t, cleanCpp, "int clean() { return 1; }\n")
+  writeTestFile(t, dirtyCpp, "#include \"app_config.h\"\n#ifdef MUE_CONFIGURATION_IS_APPPORTABLE\nint dirty() { return 2; }\n#endif\n")
+  writeTestFile(t, filepath.Join(prevDir, "app_config.h"), "#define MUE_CONFIGURATION_IS_APP 1\n/* #undef MUE_CONFIGURATION_IS_APPPORTABLE */\n")
+  writeTestFile(t, filepath.Join(curDir, "app_config.h"), "/* #undef MUE_CONFIGURATION_IS_APP */\n#define MUE_CONFIGURATION_IS_APPPORTABLE 1\n")
+  writeTestFile(t, filepath.Join(prevDir, "src", "clean", "clean.lib"), "CLEAN_LIB")
+  writeTestFile(t, filepath.Join(prevDir, "src", "dirty", "dirty.lib"), "DIRTY_LIB")
+
+  bff := strings.Join([]string{
+    "  ObjectList( 'clean-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "clean")) + "'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(cleanCpp) + "' }",
+    "  }",
+    "  Library( 'clean' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "clean", "clean.lib")) + "'",
+    "    .LibrarianAdditionalInputs = { 'clean-objs' }",
+    "  }",
+    "  ObjectList( 'dirty-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "dirty")) + "'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(dirtyCpp) + "' }",
+    "  }",
+    "  Library( 'dirty' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "dirty", "dirty.lib")) + "'",
+    "    .LibrarianAdditionalInputs = { 'dirty-objs' }",
+    "  }",
+    "  Executable( 'app' )",
+    "  {",
+    "    .Linker = 'lld-link.exe'",
+    "    .LinkerOutput = '" + filepath.ToSlash(filepath.Join(curDir, "app.exe")) + "'",
+    "    .Libraries = { 'clean', 'dirty' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'app' }",
+    "  }",
+  }, "\n")
+
+  writeTestFile(t, filepath.Join(prevDir, "fbuild.raw.bff"), bff)
+
+  res, err := rewriteBFFWithOptions(bff, curDir, rewriteOptions{
+    reuseLibsFrom: prevDir,
+    reuseRepoRoot: root,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  if res.totalObjects != 2 || res.totalLibraries != 2 {
+    t.Fatalf("expected totals=2/2, got %d/%d", res.totalObjects, res.totalLibraries)
+  }
+  if res.activeObjects != 1 || res.activeLibraries != 1 {
+    t.Fatalf("expected active=1/1 after reusing clean lib, got %d/%d", res.activeObjects, res.activeLibraries)
+  }
+}
+
 func TestReuseRejectsTaintedAutogenGeneratedCppAndChangedOptions(t *testing.T) {
   root := t.TempDir()
   curDir := filepath.Join(root, "build.release")
