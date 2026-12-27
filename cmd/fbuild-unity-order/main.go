@@ -72,7 +72,10 @@ type rewriteResult struct {
   stubbedRemoteLibs    int
   reusedLibs           int
   reusedObjLists       int
+  reusedExecs          int
   reusedHardlinks      int
+  reuseMacros          []string
+  reuseWholeHdrs       []string
 }
 
 type buildStats struct {
@@ -224,8 +227,20 @@ func main() {
     }
   }
 
+  reuseDetail := ""
+  if len(res.reuseMacros) > 0 || len(res.reuseWholeHdrs) > 0 {
+    var parts []string
+    if len(res.reuseMacros) > 0 {
+      parts = append(parts, "macros="+strings.Join(res.reuseMacros, ","))
+    }
+    if len(res.reuseWholeHdrs) > 0 {
+      parts = append(parts, "hdrs="+strings.Join(res.reuseWholeHdrs, ","))
+    }
+    reuseDetail = "; " + strings.Join(parts, "; ")
+  }
+
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; lrelease cache %d hits / %d misses; reused %d libs, %d objlists (%d files); shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; lrelease cache %d hits / %d misses; reused %d libs, %d objlists, %d execs (%d files%s); shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
     res.isolatedVolatile,
@@ -242,7 +257,9 @@ func main() {
     res.lreleaseMisses,
     res.reusedLibs,
     res.reusedObjLists,
+    res.reusedExecs,
     res.reusedHardlinks,
+    reuseDetail,
     opts.shardIndex,
     opts.shardCount,
     len(res.shardLibs),
@@ -557,6 +574,13 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       if err != nil {
         return rewriteResult{}, fmt.Errorf("Exec at line %d: %w", i+1, err)
       }
+      if execName != "" {
+        if reusedTarget, ok := reuse.reusedExecs[execName]; ok {
+          output = append(output, formatAliasBlock(em[1], execName, []string{reusedTarget})...)
+          i = blockEnd + 1
+          continue
+        }
+      }
       block := afterPass2[i : blockEnd+1]
       rewritten, fixed, err := rewriteExecBlock(block, objOwner)
       if err != nil {
@@ -714,7 +738,10 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     stubbedRemoteLibs:    stubbedRemoteLibs,
     reusedLibs:           len(reuse.reusedLibs),
     reusedObjLists:       len(reuse.reusedObjLists),
+    reusedExecs:          len(reuse.reusedExecs),
     reusedHardlinks:      reuse.hardlinkedFiles,
+    reuseMacros:          reuse.changedMacros,
+    reuseWholeHdrs:       reuse.changedWholeHdrs,
   }, nil
 }
 

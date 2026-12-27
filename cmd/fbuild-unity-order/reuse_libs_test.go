@@ -17,7 +17,7 @@ func writeTestFile(t *testing.T, path string, content string) {
   }
 }
 
-func TestReuseUnchangedLibsAndStandaloneObjectLists(t *testing.T) {
+func TestReuseUnchangedLibsStandaloneObjectListsAndPrivateExecs(t *testing.T) {
   root := t.TempDir()
   curDir := filepath.Join(root, "build.release")
   prevDir := filepath.Join(root, "build.release.prev")
@@ -26,32 +26,63 @@ func TestReuseUnchangedLibsAndStandaloneObjectLists(t *testing.T) {
   directCpp := filepath.Join(root, "src", "palette", "paletteprovider.cpp")
   indirectHdr := filepath.Join(root, "src", "project", "exportdialogmodel.h")
   indirectCpp := filepath.Join(root, "src", "project", "exportdialog.cpp")
-  qmlResCpp := filepath.Join(root, "src", "engraving", "qml_res.cpp")
+  nonMacroCpp := filepath.Join(root, "src", "custom", "custom.cpp")
+  qmlResCpp := filepath.Join(curDir, "src", "engraving", ".rcc", "qmlcache", "Score_qml.cpp")
+  remoteQmlCpp := filepath.Join(curDir, "src", "engraving", ".rcc", "qmlcache", "Remote_qml.cpp")
+  projQmlCpp := filepath.Join(curDir, "src", "project", ".rcc", "qmlcache", "Export_qml.cpp")
 
-  writeTestFile(t, cleanCpp, "#include <vector>\nint score() { return 1; }\n")
-  writeTestFile(t, directCpp, "#include \"app_config.h\"\nint pal() { return 2; }\n")
-  writeTestFile(t, indirectHdr, "#include \"app_config.h\"\nstruct ExportDialogModel {};\n")
+  // engraving includes muse_framework_config.h but never references the changed macros.
+  writeTestFile(t, cleanCpp, "#include \"muse_framework_config.h\"\n#ifdef MUSE_MODULE_AUDIO\nint score() { return 1; }\n#endif\n")
+  // palette directly checks a changed macro from app_config.h.
+  writeTestFile(t, directCpp, "#include \"app_config.h\"\n#ifdef MUE_CONFIGURATION_IS_APPPORTABLE\nint pal() { return 2; }\n#endif\n")
+  // project transitively includes a header that checks a changed macro.
+  writeTestFile(t, indirectHdr, "#include \"app_config.h\"\n#ifdef MUE_CONFIGURATION_IS_APPPORTABLE\nstruct ExportDialogModel { int p; };\n#endif\n")
   writeTestFile(t, indirectCpp, "#include \"exportdialogmodel.h\"\nint expfn() { return 3; }\n")
-  writeTestFile(t, qmlResCpp, "int qml_res() { return 4; }\n")
+  // custom includes a non-macro generated header that changed, triggering whole-header fallback.
+  writeTestFile(t, nonMacroCpp, "#include \"nonmacro_cfg.h\"\nint custom() { return 5; }\n")
 
-  // Simulate differing generated app_config.h between windows_x64 and windows_portable.
-  writeTestFile(t, filepath.Join(prevDir, "app_config.h"), "#define MUE_CONFIGURATION_IS_APP 1\n")
-  writeTestFile(t, filepath.Join(curDir, "app_config.h"), "#define MUE_CONFIGURATION_IS_APPPORTABLE 1\n")
+  // Pure macro config headers (matching app_config.h and muse_framework_config.h).
+  writeTestFile(t, filepath.Join(prevDir, "app_config.h"), "/* App */\n#define MUE_CONFIGURATION_IS_APP 1\n/* #undef MUE_CONFIGURATION_IS_APPPORTABLE */\n")
+  writeTestFile(t, filepath.Join(curDir, "app_config.h"), "/* App */\n/* #undef MUE_CONFIGURATION_IS_APP */\n#define MUE_CONFIGURATION_IS_APPPORTABLE 1\n")
+  writeTestFile(t, filepath.Join(prevDir, "muse", "framework", "muse_framework_config.h"), "#define MUSE_MODULE_AUDIO 1\n#define MUSE_MODULE_UPDATE 1\n/* #undef WIN_PORTABLE */\n")
+  writeTestFile(t, filepath.Join(curDir, "muse", "framework", "muse_framework_config.h"), "#define MUSE_MODULE_AUDIO 1\n/* #undef MUSE_MODULE_UPDATE */\n#define WIN_PORTABLE 1\n")
+
+  // Non-macro generated header forces whole-header taint fallback.
+  writeTestFile(t, filepath.Join(prevDir, "nonmacro_cfg.h"), "struct NonMacroCfg { int x; };\n")
+  writeTestFile(t, filepath.Join(curDir, "nonmacro_cfg.h"), "struct NonMacroCfg { double x; };\n")
 
   // Previous build has .lib for static libraries (no intermediate .obj needed, matching
-  // Secondary shard uploads) and .obj for the standalone ObjectList.
+  // Secondary shard uploads) and .obj + generated .cpp for the local standalone ObjectList.
   writeTestFile(t, filepath.Join(prevDir, "src", "engraving", "engraving.lib"), "ENGRAVING_LIB_BYTES")
   writeTestFile(t, filepath.Join(prevDir, "src", "palette", "palette.lib"), "PALETTE_LIB_BYTES")
   writeTestFile(t, filepath.Join(prevDir, "src", "project", "project.lib"), "PROJECT_LIB_BYTES")
-  writeTestFile(t, filepath.Join(prevDir, "src", "engraving", "qml_res.obj"), "QML_RES_OBJ_BYTES")
+  writeTestFile(t, filepath.Join(prevDir, "src", "custom", "custom.lib"), "CUSTOM_LIB_BYTES")
+  writeTestFile(t, filepath.Join(prevDir, "src", "engraving", "Score_qml.obj"), "QML_RES_OBJ_BYTES")
+  writeTestFile(t, filepath.Join(prevDir, "src", "engraving", ".rcc", "qmlcache", "Score_qml.cpp"), "int qml_res() { return 4; }\n")
+  writeTestFile(t, filepath.Join(prevDir, "src", "project", ".rcc", "qmlcache", "Export_qml.cpp"), "int exp_qml() { return 6; }\n")
 
   bff := strings.Join([]string{
+    "  Exec( 'cc_engraving_remote_qml' )",
+    "  {",
+    "    .ExecExecutable = 'qmlcachegen.exe'",
+    "    .ExecOutput = '" + filepath.ToSlash(remoteQmlCpp) + "'",
+    "  }",
+    "  Exec( 'cc_engraving_local_qml' )",
+    "  {",
+    "    .ExecExecutable = 'qmlcachegen.exe'",
+    "    .ExecOutput = '" + filepath.ToSlash(qmlResCpp) + "'",
+    "  }",
+    "  Exec( 'cc_project_qml' )",
+    "  {",
+    "    .ExecExecutable = 'qmlcachegen.exe'",
+    "    .ExecOutput = '" + filepath.ToSlash(projQmlCpp) + "'",
+    "  }",
     "  ObjectList( 'engraving-objs' )",
     "  {",
     "    .Compiler = 'Compiler_CXX'",
     "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
     "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "engraving")) + "'",
-    "    .CompilerInputFiles = { '" + filepath.ToSlash(cleanCpp) + "' }",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(cleanCpp) + "', '" + filepath.ToSlash(remoteQmlCpp) + "' }",
     "  }",
     "  Library( 'engraving' )",
     "  {",
@@ -77,13 +108,26 @@ func TestReuseUnchangedLibsAndStandaloneObjectLists(t *testing.T) {
     "    .Compiler = 'Compiler_CXX'",
     "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
     "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "project")) + "'",
-    "    .CompilerInputFiles = { '" + filepath.ToSlash(indirectCpp) + "' }",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(indirectCpp) + "', '" + filepath.ToSlash(projQmlCpp) + "' }",
     "  }",
     "  Library( 'project' )",
     "  {",
     "    .Librarian = 'lib.exe'",
     "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "project", "project.lib")) + "'",
     "    .LibrarianAdditionalInputs = { 'project-objs' }",
+    "  }",
+    "  ObjectList( 'custom-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "custom")) + "'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(nonMacroCpp) + "' }",
+    "  }",
+    "  Library( 'custom' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "custom", "custom.lib")) + "'",
+    "    .LibrarianAdditionalInputs = { 'custom-objs' }",
     "  }",
     "  ObjectList( 'engraving_qml_res' )",
     "  {",
@@ -111,8 +155,8 @@ func TestReuseUnchangedLibsAndStandaloneObjectLists(t *testing.T) {
   if res.reusedObjLists != 1 {
     t.Fatalf("expected 1 reused standalone objlist (engraving_qml_res), got %d\nBFF:\n%s", res.reusedObjLists, res.bffContent)
   }
-  if res.reusedHardlinks != 2 {
-    t.Fatalf("expected 2 hardlinked files, got %d", res.reusedHardlinks)
+  if res.reusedExecs != 2 {
+    t.Fatalf("expected 2 reused private Execs (cc_engraving_remote_qml, cc_engraving_local_qml), got %d\nBFF:\n%s", res.reusedExecs, res.bffContent)
   }
 
   if !strings.Contains(res.bffContent, "Alias( 'engraving' )") {
@@ -121,20 +165,32 @@ func TestReuseUnchangedLibsAndStandaloneObjectLists(t *testing.T) {
   if !strings.Contains(res.bffContent, "Alias( 'engraving_qml_res' )") {
     t.Fatalf("expected engraving_qml_res ObjectList to be replaced by Alias:\n%s", res.bffContent)
   }
+  if !strings.Contains(res.bffContent, "Alias( 'cc_engraving_remote_qml' )") {
+    t.Fatalf("expected cc_engraving_remote_qml Exec to be replaced by Alias:\n%s", res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Alias( 'cc_engraving_local_qml' )") {
+    t.Fatalf("expected cc_engraving_local_qml Exec to be replaced by Alias:\n%s", res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Exec( 'cc_project_qml' )") {
+    t.Fatalf("expected cc_project_qml Exec to remain active for unreused project:\n%s", res.bffContent)
+  }
   if !strings.Contains(res.bffContent, "Library( 'palette' )") {
-    t.Fatalf("expected palette Library to remain un-reused due to direct app_config.h include:\n%s", res.bffContent)
+    t.Fatalf("expected palette Library to remain un-reused due to changed macro use:\n%s", res.bffContent)
   }
   if !strings.Contains(res.bffContent, "Library( 'project' )") {
-    t.Fatalf("expected project Library to remain un-reused due to transitive app_config.h include:\n%s", res.bffContent)
+    t.Fatalf("expected project Library to remain un-reused due to transitive changed macro use:\n%s", res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Library( 'custom' )") {
+    t.Fatalf("expected custom Library to remain un-reused due to non-macro header diff:\n%s", res.bffContent)
   }
 
   gotLib, err := os.ReadFile(filepath.Join(curDir, "src", "engraving", "engraving.lib"))
   if err != nil || string(gotLib) != "ENGRAVING_LIB_BYTES" {
     t.Fatalf("expected reused engraving.lib on disk, got %q (err=%v)", string(gotLib), err)
   }
-  gotObj, err := os.ReadFile(filepath.Join(curDir, "src", "engraving", "qml_res.obj"))
+  gotObj, err := os.ReadFile(filepath.Join(curDir, "src", "engraving", "Score_qml.obj"))
   if err != nil || string(gotObj) != "QML_RES_OBJ_BYTES" {
-    t.Fatalf("expected reused qml_res.obj on disk, got %q (err=%v)", string(gotObj), err)
+    t.Fatalf("expected reused Score_qml.obj on disk, got %q (err=%v)", string(gotObj), err)
   }
 }
 
@@ -150,15 +206,15 @@ func TestReuseRejectsTaintedAutogenGeneratedCppAndChangedOptions(t *testing.T) {
   unityExcludedCpp := filepath.Join(root, "src", "unitymod", "excluded_tainted.cpp")
 
   writeTestFile(t, cleanHdr, "struct Clean {};\n")
-  writeTestFile(t, taintedHdr, "#include \"app_config.h\"\nstruct ExportDialogModel {};\n")
+  writeTestFile(t, taintedHdr, "#include \"app_config.h\"\n#ifdef MUE_CONFIGURATION_IS_APPPORTABLE\nstruct ExportDialogModel {};\n#endif\n")
   writeTestFile(t, optCpp, "int opt() { return 0; }\n")
-  writeTestFile(t, unityCleanCpp, "int a() { return 1; }\n")
-  writeTestFile(t, unityExcludedCpp, "#include \"app_config.h\"\nint b() { return 2; }\n")
+  writeTestFile(t, unityCleanCpp, "#include \"app_config.h\"\nint a() { return 1; }\n")
+  writeTestFile(t, unityExcludedCpp, "#include \"app_config.h\"\n#ifdef MUE_CONFIGURATION_IS_APPPORTABLE\nint b() { return 2; }\n#endif\n")
 
-  writeTestFile(t, filepath.Join(prevDir, "app_config.h"), "#define MUE_CONFIGURATION_IS_APP 1\n")
-  writeTestFile(t, filepath.Join(curDir, "app_config.h"), "#define MUE_CONFIGURATION_IS_APPPORTABLE 1\n")
+  writeTestFile(t, filepath.Join(prevDir, "app_config.h"), "#define MUE_CONFIGURATION_IS_APP 1\n/* #undef MUE_CONFIGURATION_IS_APPPORTABLE */\n")
+  writeTestFile(t, filepath.Join(curDir, "app_config.h"), "/* #undef MUE_CONFIGURATION_IS_APP */\n#define MUE_CONFIGURATION_IS_APPPORTABLE 1\n")
 
-  // Identical AutogenInfo.json for project, but its listed header includes app_config.h.
+  // Identical AutogenInfo.json for project, but its listed header uses a changed macro.
   autogenJSON := "{\"HEADERS\":[[\"" + filepath.ToSlash(taintedHdr) + "\",\"MU\",\"EWIEGA46WW/moc_exportdialogmodel.cpp\"]],\"SOURCES\":[]}\n"
   writeTestFile(t, filepath.Join(prevDir, "CMakeFiles", "project_autogen.dir", "AutogenInfo.json"), autogenJSON)
   writeTestFile(t, filepath.Join(curDir, "CMakeFiles", "project_autogen.dir", "AutogenInfo.json"), autogenJSON)

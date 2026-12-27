@@ -17,6 +17,9 @@ import (
 type reusePlan struct {
   reusedLibs         map[string]string
   reusedObjLists     map[string][]string
+  reusedExecs        map[string]string
+  changedMacros      []string
+  changedWholeHdrs   []string
   changedGenFiles    int
   taintedHeaderCount int
   hardlinkedFiles    int
@@ -32,9 +35,12 @@ type rawBFFIndex struct {
   libOutputs   map[string]string
   libInputs    map[string][]string
   execByOutput map[string]rawExecInfo
+  execByName   map[string]rawExecInfo
 }
 
 type rawExecInfo struct {
+  name      string
+  output    string
   block     string
   inputs    []string
   arguments string
@@ -45,7 +51,13 @@ type autogenInfoJSON struct {
   Sources [][]string `json:"SOURCES"`
 }
 
-var includeLineRe = regexp.MustCompile(`^\s*#\s*include\s*[<"]([^">]+)[">]`)
+var (
+  includeLineRe   = regexp.MustCompile(`^\s*#\s*include\s*[<"]([^">]+)[">]`)
+  defineLineRe    = regexp.MustCompile(`^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*(.*))?$`)
+  undefLineRe     = regexp.MustCompile(`^\s*#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$`)
+  cmakeUndefRe    = regexp.MustCompile(`^\s*/\*\s*#\s*undef\s+([A-Za-z_][A-Za-z0-9_]*)\s*\*/\s*$`)
+  singleCommentRe = regexp.MustCompile(`^\s*(?://.*|/\*.*\*/)\s*$`)
+)
 
 func buildReusePlan(
   curRawBFF string,
@@ -57,6 +69,7 @@ func buildReusePlan(
   plan := reusePlan{
     reusedLibs:     make(map[string]string),
     reusedObjLists: make(map[string][]string),
+    reusedExecs:    make(map[string]string),
   }
   if strings.TrimSpace(prevBuildDir) == "" {
     return plan, nil
@@ -77,7 +90,7 @@ func buildReusePlan(
     return plan, fmt.Errorf("parse current fbuild.bff: %w", err)
   }
 
-  changedGenRel, changedHeaderBases, taintedAutogenDirs, err := diffGeneratedBuildFiles(
+  diffRes, err := diffGeneratedBuildFiles(
     curBuildDir,
     prevBuildDir,
     curIdx.execByOutput,
@@ -86,20 +99,49 @@ func buildReusePlan(
   if err != nil {
     return plan, err
   }
-  plan.changedGenFiles = len(changedGenRel)
+  plan.changedGenFiles = len(diffRes.changedRel)
 
-  changedBatContents := collectChangedBatchContents(curBuildDir, changedGenRel)
+  changedMacros := make([]string, 0, len(diffRes.changedMacros))
+  for macro := range diffRes.changedMacros {
+    changedMacros = append(changedMacros, macro)
+  }
+  sort.Strings(changedMacros)
+  plan.changedMacros = changedMacros
 
-  taintedHeaders, err := computeTaintedHeaders(changedHeaderBases, repoRoot, curBuildDir, prevBuildDir)
+  changedWholeHdrs := make([]string, 0, len(diffRes.changedWholeHeaderBases))
+  for hdr := range diffRes.changedWholeHeaderBases {
+    changedWholeHdrs = append(changedWholeHdrs, hdr)
+  }
+  sort.Strings(changedWholeHdrs)
+  plan.changedWholeHdrs = changedWholeHdrs
+
+  changedMacroRe := compileWordSetRegex(changedMacros)
+  changedBatContents := collectChangedBatchContents(curBuildDir, diffRes.changedRel)
+
+  taintedHeaders, err := computeTaintedHeaders(
+    diffRes.changedWholeHeaderBases,
+    diffRes.macroOnlyHeaderPaths,
+    changedMacroRe,
+    repoRoot,
+    curBuildDir,
+    prevBuildDir,
+  )
   if err != nil {
     return plan, err
   }
   plan.taintedHeaderCount = len(taintedHeaders)
 
-  markTaintedAutogenTargets(curBuildDir, taintedHeaders, taintedAutogenDirs)
+  markTaintedAutogenTargets(curBuildDir, taintedHeaders, changedMacroRe, diffRes.taintedAutogenDirs)
 
   includeScanCache := make(map[string]bool)
   objCleanCache := make(map[string]bool)
+
+  isFileContentTainted := func(filePath string) bool {
+    if len(taintedHeaders) == 0 && changedMacroRe == nil {
+      return false
+    }
+    return fileIncludesHeaderOrMentionsMacro(filePath, taintedHeaders, changedMacroRe)
+  }
 
   isSourceTainted := func(srcPath string) bool {
     diskPath := resolveBuildOrRepoPath(srcPath, curBuildDir)
@@ -111,7 +153,7 @@ func buildReusePlan(
     // Check generated files located inside the current build directory.
     if rel, ok := relUnderDir(diskPath, curBuildDir); ok {
       relLow := strings.ToLower(rel)
-      if changedGenRel[relLow] {
+      if diffRes.changedRel[relLow] {
         includeScanCache[normKey] = true
         return true
       }
@@ -122,7 +164,7 @@ func buildReusePlan(
           break
         }
       }
-      for dirPrefix := range taintedAutogenDirs {
+      for dirPrefix := range diffRes.taintedAutogenDirs {
         if strings.Contains(relLow, dirPrefix) {
           includeScanCache[normKey] = true
           return true
@@ -137,13 +179,13 @@ func buildReusePlan(
           includeScanCache[normKey] = true
           return true
         }
-        if execArgsReferenceChangedFile(curExec.arguments, curBuildDir, changedGenRel) {
+        if execArgsReferenceChangedFile(curExec.arguments, curBuildDir, diffRes.changedRel) {
           includeScanCache[normKey] = true
           return true
         }
         for _, execInp := range curExec.inputs {
           inpDisk := resolveBuildOrRepoPath(execInp, curBuildDir)
-          if inpRel, inBuild := relUnderDir(inpDisk, curBuildDir); inBuild && changedGenRel[strings.ToLower(inpRel)] {
+          if inpRel, inBuild := relUnderDir(inpDisk, curBuildDir); inBuild && diffRes.changedRel[strings.ToLower(inpRel)] {
             includeScanCache[normKey] = true
             return true
           }
@@ -153,7 +195,7 @@ func buildReusePlan(
               scanPath = prevInp
             }
           }
-          if len(taintedHeaders) > 0 && fileIncludesAnyHeader(scanPath, taintedHeaders) {
+          if isFileContentTainted(scanPath) {
             includeScanCache[normKey] = true
             return true
           }
@@ -176,7 +218,7 @@ func buildReusePlan(
             }
           }
         }
-        if len(taintedHeaders) > 0 && isRegularFile(prevDisk) && fileIncludesAnyHeader(prevDisk, taintedHeaders) {
+        if isRegularFile(prevDisk) && isFileContentTainted(prevDisk) {
           includeScanCache[normKey] = true
           return true
         }
@@ -185,12 +227,27 @@ func buildReusePlan(
       }
     }
 
-    tainted := false
-    if len(taintedHeaders) > 0 {
-      tainted = fileIncludesAnyHeader(diskPath, taintedHeaders)
-    }
+    tainted := isFileContentTainted(diskPath)
     includeScanCache[normKey] = tainted
     return tainted
+  }
+
+  collectObjListSources := func(objName string) []string {
+    allSources := make([]string, 0, len(curIdx.objInputs[objName]))
+    allSources = append(allSources, curIdx.objInputs[objName]...)
+    for _, uName := range curIdx.objUnities[objName] {
+      spec := curIdx.unitySpecs[uName]
+      excluded := make(map[string]bool, len(spec.excludedFiles))
+      for _, f := range spec.excludedFiles {
+        excluded[f] = true
+      }
+      for _, f := range spec.inputFiles {
+        if !excluded[f] {
+          allSources = append(allSources, f)
+        }
+      }
+    }
+    return allSources
   }
 
   isObjListInputsClean := func(objName string) bool {
@@ -204,9 +261,6 @@ func buildReusePlan(
       return false
     }
 
-    allSources := make([]string, 0, len(curIdx.objInputs[objName]))
-    allSources = append(allSources, curIdx.objInputs[objName]...)
-
     for _, uName := range curIdx.objUnities[objName] {
       curU, okCU := curIdx.unities[uName]
       prevU, okPU := prevIdx.unities[uName]
@@ -214,19 +268,9 @@ func buildReusePlan(
         objCleanCache[objName] = false
         return false
       }
-      spec := curIdx.unitySpecs[uName]
-      excluded := make(map[string]bool, len(spec.excludedFiles))
-      for _, f := range spec.excludedFiles {
-        excluded[f] = true
-      }
-      for _, f := range spec.inputFiles {
-        if !excluded[f] {
-          allSources = append(allSources, f)
-        }
-      }
     }
 
-    for _, src := range allSources {
+    for _, src := range collectObjListSources(objName) {
       if isSourceTainted(src) {
         objCleanCache[objName] = false
         return false
@@ -237,19 +281,19 @@ func buildReusePlan(
     return true
   }
 
-  ownedByLib := make(map[string]bool)
+  ownedByLib := make(map[string]string)
   libNames := make([]string, 0, len(curIdx.libraries))
   for libName := range curIdx.libraries {
     libNames = append(libNames, libName)
     for _, inp := range curIdx.libInputs[libName] {
       if _, isObj := curIdx.objLists[inp]; isObj {
-        ownedByLib[inp] = true
+        ownedByLib[inp] = libName
       }
     }
   }
   sort.Strings(libNames)
 
-  // Step 1: Identify and link unchanged static Libraries.
+  // Identify and hardlink unchanged static Libraries.
   for _, libName := range libNames {
     curBlock := curIdx.libraries[libName]
     prevBlock, okPrev := prevIdx.libraries[libName]
@@ -289,10 +333,10 @@ func buildReusePlan(
     plan.hardlinkedFiles++
   }
 
-  // Step 2: Identify and link unchanged standalone ObjectLists (e.g., Qt QML OBJECT libraries).
+  // Identify and hardlink unchanged standalone ObjectLists such as Qt QML OBJECT libraries.
   objNames := make([]string, 0, len(curIdx.objLists))
   for objName := range curIdx.objLists {
-    if !ownedByLib[objName] {
+    if ownedByLib[objName] == "" {
       objNames = append(objNames, objName)
     }
   }
@@ -332,7 +376,78 @@ func buildReusePlan(
     plan.reusedObjLists[objName] = outs
   }
 
+  // Track which generated source files are only consumed by already-reused targets so
+  // private qmlcachegen, rcc, and qmltyperegistrar Execs can be skipped cleanly.
+  reusedSourceArtifact := make(map[string]string)
+  activeSources := make(map[string]bool)
+  for objName := range curIdx.objLists {
+    ownerLib := ownedByLib[objName]
+    reusedArtifact := ""
+    if ownerLib != "" {
+      reusedArtifact = plan.reusedLibs[ownerLib]
+    } else if outs, ok := plan.reusedObjLists[objName]; ok && len(outs) > 0 {
+      reusedArtifact = outs[0]
+    }
+    for _, src := range collectObjListSources(objName) {
+      key := normObjKey(resolveBuildOrRepoPath(src, curBuildDir))
+      if reusedArtifact != "" {
+        if _, exists := reusedSourceArtifact[key]; !exists {
+          reusedSourceArtifact[key] = reusedArtifact
+        }
+      } else {
+        activeSources[key] = true
+      }
+    }
+  }
+
+  execNames := make([]string, 0, len(curIdx.execByName))
+  for name := range curIdx.execByName {
+    execNames = append(execNames, name)
+  }
+  sort.Strings(execNames)
+
+  for _, execName := range execNames {
+    curExec := curIdx.execByName[execName]
+    if !isReusablePrivateExecOutput(curExec.output) {
+      continue
+    }
+    outKey := normObjKey(resolveBuildOrRepoPath(curExec.output, curBuildDir))
+    artifactPath, consumedByReused := reusedSourceArtifact[outKey]
+    if !consumedByReused || activeSources[outKey] {
+      continue
+    }
+    prevExec, hasPrev := prevIdx.execByOutput[outKey]
+    if !hasPrev || curExec.block != prevExec.block {
+      continue
+    }
+    if execArgsReferenceChangedFile(curExec.arguments, curBuildDir, diffRes.changedRel) {
+      continue
+    }
+    // Hardlink the generated .cpp when present locally; otherwise alias the reused .lib.
+    prevOutDisk, curOutDisk, okPaths := mapBuildOutputPath(curExec.output, curBuildDir, prevBuildDir)
+    if okPaths && isRegularFile(prevOutDisk) {
+      if err := linkOrCopyFile(prevOutDisk, curOutDisk); err != nil {
+        return plan, fmt.Errorf("reuse exec output %s: %w", execName, err)
+      }
+      plan.reusedExecs[execName] = curExec.output
+      plan.hardlinkedFiles++
+    } else {
+      plan.reusedExecs[execName] = artifactPath
+    }
+  }
+
   return plan, nil
+}
+
+func isReusablePrivateExecOutput(out string) bool {
+  if out == "" {
+    return false
+  }
+  if isPrivateLibraryExecOutput(out) {
+    return true
+  }
+  norm := strings.ToLower(strings.ReplaceAll(out, "\\", "/"))
+  return strings.HasSuffix(norm, "_qmltyperegistrations.cpp")
 }
 
 func indexRawBFF(content string, buildDir string) (rawBFFIndex, error) {
@@ -346,6 +461,7 @@ func indexRawBFF(content string, buildDir string) (rawBFFIndex, error) {
     libOutputs:   make(map[string]string),
     libInputs:    make(map[string][]string),
     execByOutput: make(map[string]rawExecInfo),
+    execByName:   make(map[string]rawExecInfo),
   }
   normalized := strings.ReplaceAll(content, "\r\n", "\n")
   lines := strings.Split(normalized, "\n")
@@ -410,6 +526,7 @@ func indexRawBFF(content string, buildDir string) (rawBFFIndex, error) {
     }
 
     if m := execStartRe.FindStringSubmatch(lines[i]); m != nil {
+      execName := m[2]
       blockEnd, err := findBlockEnd(lines, i+1)
       if err != nil {
         return idx, err
@@ -425,11 +542,17 @@ func indexRawBFF(content string, buildDir string) (rawBFFIndex, error) {
         if singleInp != "" {
           inputs = append(inputs, singleInp)
         }
-        outKey := normObjKey(resolveBuildOrRepoPath(outFile, buildDir))
-        idx.execByOutput[outKey] = rawExecInfo{
+        info := rawExecInfo{
+          name:      execName,
+          output:    outFile,
           block:     normalizeBlockText(block),
           inputs:    inputs,
           arguments: parseStringPropFromBlock(block, "ExecArguments"),
+        }
+        outKey := normObjKey(resolveBuildOrRepoPath(outFile, buildDir))
+        idx.execByOutput[outKey] = info
+        if execName != "" {
+          idx.execByName[execName] = info
         }
       }
       i = blockEnd + 1
@@ -455,23 +578,35 @@ func normalizeBlockText(block []string) string {
   return sb.String()
 }
 
+type generatedDiffResult struct {
+  changedRel              map[string]bool
+  changedWholeHeaderBases map[string]bool
+  changedMacros           map[string]bool
+  macroOnlyHeaderPaths    map[string]bool
+  taintedAutogenDirs      map[string]bool
+}
+
 func diffGeneratedBuildFiles(
   curBuildDir string,
   prevBuildDir string,
   curExecByOut map[string]rawExecInfo,
   prevExecByOut map[string]rawExecInfo,
-) (map[string]bool, map[string]bool, map[string]bool, error) {
-  changedRel := make(map[string]bool)
-  changedHeaderBases := make(map[string]bool)
-  taintedAutogenDirs := make(map[string]bool)
+) (generatedDiffResult, error) {
+  res := generatedDiffResult{
+    changedRel:              make(map[string]bool),
+    changedWholeHeaderBases: make(map[string]bool),
+    changedMacros:           make(map[string]bool),
+    macroOnlyHeaderPaths:    make(map[string]bool),
+    taintedAutogenDirs:      make(map[string]bool),
+  }
 
   absCur, err := filepath.Abs(curBuildDir)
   if err != nil {
-    return nil, nil, nil, err
+    return res, err
   }
   absPrev, err := filepath.Abs(prevBuildDir)
   if err != nil {
-    return nil, nil, nil, err
+    return res, err
   }
 
   skipExts := map[string]bool{
@@ -515,11 +650,11 @@ func diffGeneratedBuildFiles(
       }
       prevPath := filepath.Join(absPrev, rel)
       if !filesEqualBytes(walkPath, prevPath) {
-        changedRel[relLow] = true
+        res.changedRel[relLow] = true
         parentName := strings.ToLower(filepath.Base(filepath.Dir(walkPath)))
         if strings.HasSuffix(parentName, "_autogen.dir") {
           targetAutogen := strings.TrimSuffix(parentName, ".dir") + "/"
-          taintedAutogenDirs[targetAutogen] = true
+          res.taintedAutogenDirs[targetAutogen] = true
         }
       }
       return nil
@@ -532,18 +667,26 @@ func diffGeneratedBuildFiles(
 
     prevPath := filepath.Join(absPrev, rel)
     if !filesEqualBytes(walkPath, prevPath) {
-      changedRel[relLow] = true
+      res.changedRel[relLow] = true
       if isHeaderExt(ext) {
-        changedHeaderBases[strings.ToLower(name)] = true
+        macros, macroOnly := tryDiffMacroOnlyHeader(walkPath, prevPath)
+        if macroOnly {
+          for _, m := range macros {
+            res.changedMacros[m] = true
+          }
+          res.macroOnlyHeaderPaths[normObjKey(walkPath)] = true
+        } else {
+          res.changedWholeHeaderBases[strings.ToLower(name)] = true
+        }
       }
     }
     return nil
   })
   if err != nil {
-    return nil, nil, nil, err
+    return res, err
   }
 
-  // Also flag headers that existed in prevBuildDir but were removed in curBuildDir,
+  // Flag headers that existed in prevBuildDir but were removed in curBuildDir,
   // ignoring build-time headers produced by identical Exec nodes.
   _ = filepath.WalkDir(absPrev, func(walkPath string, d os.DirEntry, walkErr error) error {
     if walkErr != nil {
@@ -573,13 +716,110 @@ func diffGeneratedBuildFiles(
         return nil
       }
       relLow := strings.ToLower(filepath.ToSlash(rel))
-      changedRel[relLow] = true
-      changedHeaderBases[strings.ToLower(name)] = true
+      res.changedRel[relLow] = true
+      res.changedWholeHeaderBases[strings.ToLower(name)] = true
     }
     return nil
   })
 
-  return changedRel, changedHeaderBases, taintedAutogenDirs, nil
+  return res, nil
+}
+
+// tryDiffMacroOnlyHeader compares two C/C++ generated headers and returns the changed
+// macro identifiers when both files contain only macro definitions, undefs, and comments.
+func tryDiffMacroOnlyHeader(curPath string, prevPath string) ([]string, bool) {
+  curBytes, errCur := os.ReadFile(curPath)
+  prevBytes, errPrev := os.ReadFile(prevPath)
+  if errCur != nil || errPrev != nil {
+    return nil, false
+  }
+  curMacros, okCur := parseMacroOnlyHeader(string(curBytes))
+  prevMacros, okPrev := parseMacroOnlyHeader(string(prevBytes))
+  if !okCur || !okPrev {
+    return nil, false
+  }
+
+  diffSet := make(map[string]bool)
+  for name, curVal := range curMacros {
+    if prevVal, ok := prevMacros[name]; !ok || prevVal != curVal {
+      diffSet[name] = true
+    }
+  }
+  for name, prevVal := range prevMacros {
+    if curVal, ok := curMacros[name]; !ok || curVal != prevVal {
+      diffSet[name] = true
+    }
+  }
+
+  changed := make([]string, 0, len(diffSet))
+  for name := range diffSet {
+    changed = append(changed, name)
+  }
+  sort.Strings(changed)
+  return changed, true
+}
+
+func parseMacroOnlyHeader(content string) (map[string]string, bool) {
+  macros := make(map[string]string)
+  normalized := strings.ReplaceAll(content, "\r\n", "\n")
+  lines := strings.Split(normalized, "\n")
+  inBlockComment := false
+
+  for _, rawLine := range lines {
+    trimmed := strings.TrimSpace(rawLine)
+    if inBlockComment {
+      if idx := strings.Index(trimmed, "*/"); idx >= 0 {
+        inBlockComment = false
+        rest := strings.TrimSpace(trimmed[idx+2:])
+        if rest != "" {
+          return nil, false
+        }
+      }
+      continue
+    }
+    if trimmed == "" {
+      continue
+    }
+    if m := cmakeUndefRe.FindStringSubmatch(trimmed); m != nil {
+      macros[m[1]] = "undef"
+      continue
+    }
+    if singleCommentRe.MatchString(trimmed) {
+      continue
+    }
+    if strings.HasPrefix(trimmed, "/*") {
+      inBlockComment = true
+      continue
+    }
+    if m := defineLineRe.FindStringSubmatch(trimmed); m != nil {
+      if strings.HasSuffix(trimmed, "\\") {
+        return nil, false
+      }
+      macros[m[1]] = "define:" + strings.TrimSpace(m[2])
+      continue
+    }
+    if m := undefLineRe.FindStringSubmatch(trimmed); m != nil {
+      macros[m[1]] = "undef"
+      continue
+    }
+    return nil, false
+  }
+
+  if inBlockComment {
+    return nil, false
+  }
+  return macros, true
+}
+
+func compileWordSetRegex(words []string) *regexp.Regexp {
+  if len(words) == 0 {
+    return nil
+  }
+  quoted := make([]string, 0, len(words))
+  for _, w := range words {
+    quoted = append(quoted, regexp.QuoteMeta(w))
+  }
+  return regexp.MustCompile(`\b(?:` + strings.Join(quoted, "|") + `)\b`)
 }
 
 func collectChangedBatchContents(curBuildDir string, changedGenRel map[string]bool) []string {
@@ -626,16 +866,18 @@ func isHeaderExt(ext string) bool {
 }
 
 func computeTaintedHeaders(
-  seedBases map[string]bool,
+  seedWholeBases map[string]bool,
+  macroOnlyHeaderPaths map[string]bool,
+  changedMacroRe *regexp.Regexp,
   repoRoot string,
   curBuildDir string,
   prevBuildDir string,
 ) (map[string]bool, error) {
-  tainted := make(map[string]bool, len(seedBases))
-  for b := range seedBases {
+  tainted := make(map[string]bool, len(seedWholeBases))
+  for b := range seedWholeBases {
     tainted[b] = true
   }
-  if len(tainted) == 0 {
+  if len(tainted) == 0 && changedMacroRe == nil {
     return tainted, nil
   }
 
@@ -648,7 +890,7 @@ func computeTaintedHeaders(
   reverseIncludes := make(map[string][]string)
   roots := []string{}
   if repoRoot != "" {
-    for _, sub := range []string{"src", "muse", "thirdparty"} {
+    for _, sub := range []string{"src", "muse", "thirdparty", "muse_deps"} {
       cand := filepath.Join(repoRoot, sub)
       if st, err := os.Stat(cand); err == nil && st.IsDir() {
         roots = append(roots, cand)
@@ -683,9 +925,19 @@ func computeTaintedHeaders(
       if !isHeaderExt(strings.ToLower(filepath.Ext(name))) {
         return nil
       }
+      // Do not taint the macro-only config headers themselves; only taint headers that reference a changed macro.
+      absWalk, _ := filepath.Abs(walkPath)
+      if macroOnlyHeaderPaths[normObjKey(absWalk)] || macroOnlyHeaderPaths[normObjKey(walkPath)] {
+        return nil
+      }
+
       selfBase := strings.ToLower(name)
-      for _, incBase := range extractIncludedHeaderBases(walkPath) {
+      incBases, mentionsMacro := scanHeaderIncludesAndMacros(walkPath, changedMacroRe)
+      for _, incBase := range incBases {
         reverseIncludes[incBase] = append(reverseIncludes[incBase], selfBase)
+      }
+      if mentionsMacro {
+        tainted[selfBase] = true
       }
       return nil
     })
@@ -712,9 +964,10 @@ func computeTaintedHeaders(
 func markTaintedAutogenTargets(
   curBuildDir string,
   taintedHeaders map[string]bool,
+  changedMacroRe *regexp.Regexp,
   taintedAutogenDirs map[string]bool,
 ) {
-  if len(taintedHeaders) == 0 {
+  if len(taintedHeaders) == 0 && changedMacroRe == nil {
     return
   }
   absCur, err := filepath.Abs(curBuildDir)
@@ -742,7 +995,7 @@ func markTaintedAutogenTargets(
         continue
       }
       hPath := entry[0]
-      if taintedHeaders[strings.ToLower(pathBase(hPath))] || fileIncludesAnyHeader(hPath, taintedHeaders) {
+      if taintedHeaders[strings.ToLower(pathBase(hPath))] || fileIncludesHeaderOrMentionsMacro(hPath, taintedHeaders, changedMacroRe) {
         isTainted = true
         break
       }
@@ -752,7 +1005,7 @@ func markTaintedAutogenTargets(
         if len(entry) == 0 {
           continue
         }
-        if fileIncludesAnyHeader(entry[0], taintedHeaders) {
+        if fileIncludesHeaderOrMentionsMacro(entry[0], taintedHeaders, changedMacroRe) {
           isTainted = true
           break
         }
@@ -768,36 +1021,59 @@ func markTaintedAutogenTargets(
   })
 }
 
-func extractIncludedHeaderBases(filePath string) []string {
+func scanHeaderIncludesAndMacros(filePath string, changedMacroRe *regexp.Regexp) ([]string, bool) {
   fh, err := os.Open(filePath)
   if err != nil {
-    return nil
+    return nil, false
   }
   defer fh.Close()
 
   var bases []string
+  mentionsMacro := false
   scanner := bufio.NewScanner(fh)
   buf := make([]byte, 0, 64*1024)
   scanner.Buffer(buf, 1024*1024)
   for scanner.Scan() {
     line := scanner.Text()
-    if !strings.Contains(line, "include") {
-      continue
+    if strings.Contains(line, "include") {
+      if m := includeLineRe.FindStringSubmatch(line); m != nil {
+        bases = append(bases, strings.ToLower(pathBase(m[1])))
+      }
     }
-    m := includeLineRe.FindStringSubmatch(line)
-    if m != nil {
-      bases = append(bases, strings.ToLower(pathBase(m[1])))
+    if !mentionsMacro && changedMacroRe != nil && changedMacroRe.MatchString(line) {
+      mentionsMacro = true
     }
   }
-  return bases
+  return bases, mentionsMacro
 }
 
-func fileIncludesAnyHeader(filePath string, taintedHeaders map[string]bool) bool {
-  if len(taintedHeaders) == 0 {
+func fileIncludesHeaderOrMentionsMacro(
+  filePath string,
+  taintedHeaders map[string]bool,
+  changedMacroRe *regexp.Regexp,
+) bool {
+  if len(taintedHeaders) == 0 && changedMacroRe == nil {
     return false
   }
-  for _, incBase := range extractIncludedHeaderBases(filePath) {
-    if taintedHeaders[incBase] {
+  fh, err := os.Open(filePath)
+  if err != nil {
+    return false
+  }
+  defer fh.Close()
+
+  scanner := bufio.NewScanner(fh)
+  buf := make([]byte, 0, 64*1024)
+  scanner.Buffer(buf, 1024*1024)
+  for scanner.Scan() {
+    line := scanner.Text()
+    if len(taintedHeaders) > 0 && strings.Contains(line, "include") {
+      if m := includeLineRe.FindStringSubmatch(line); m != nil {
+        if taintedHeaders[strings.ToLower(pathBase(m[1]))] {
+          return true
+        }
+      }
+    }
+    if changedMacroRe != nil && changedMacroRe.MatchString(line) {
       return true
     }
   }
@@ -843,8 +1119,8 @@ func mapBuildOutputPath(bffOutPath string, curBuildDir string, prevBuildDir stri
   return "", "", false
 }
 
-func isRegularFile(path string) bool {
-  st, err := os.Stat(path)
+func isRegularFile(filePath string) bool {
+  st, err := os.Stat(filePath)
   return err == nil && !st.IsDir()
 }
 
