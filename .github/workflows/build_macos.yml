@@ -373,18 +373,18 @@ jobs:
       matrix:
         node: ${{ fromJson(needs.prepare.outputs.node_matrix) }}
     env:
-      QT_BASE_DIR: ${{ runner.temp }}/_qt
-      FBUILD_CACHE_ARM64_DIR: ${{ runner.temp }}/_fbuild-cache-arm64
-      FBUILD_DELTA_ARM64_DIR: ${{ runner.temp }}/_fbuild-delta-arm64
-      FBUILD_CACHE_X64_DIR: ${{ runner.temp }}/_fbuild-cache-x86_64
-      FBUILD_DELTA_X64_DIR: ${{ runner.temp }}/_fbuild-delta-x86_64
-      META_CACHE_DIR: ${{ runner.temp }}/_meta-cache
-      TOOLS_CACHE_DIR: ${{ runner.temp }}/_meta-cache/tools
-      QMLCACHE_DIR: ${{ runner.temp }}/_meta-cache/qmlcache
-      AUTOGEN_CACHE_DIR: ${{ runner.temp }}/_meta-cache/autogen
-      LRELEASE_CACHE_DIR: ${{ runner.temp }}/_meta-cache/lrelease
-      CMAKE_SKELETON_DIR: ${{ runner.temp }}/_meta-cache/cmake-skeleton
-      FASTBUILD_TEMP_PATH: ${{ runner.temp }}/_fbuild-tmp
+      QT_BASE_DIR: /Users/runner/work/_qt
+      FBUILD_CACHE_ARM64_DIR: /Users/runner/work/_fbuild-cache-arm64
+      FBUILD_DELTA_ARM64_DIR: /Users/runner/work/_fbuild-delta-arm64
+      FBUILD_CACHE_X64_DIR: /Users/runner/work/_fbuild-cache-x86_64
+      FBUILD_DELTA_X64_DIR: /Users/runner/work/_fbuild-delta-x86_64
+      META_CACHE_DIR: /Users/runner/work/_meta-cache
+      TOOLS_CACHE_DIR: /Users/runner/work/_meta-cache/tools
+      QMLCACHE_DIR: /Users/runner/work/_meta-cache/qmlcache
+      AUTOGEN_CACHE_DIR: /Users/runner/work/_meta-cache/autogen
+      LRELEASE_CACHE_DIR: /Users/runner/work/_meta-cache/lrelease
+      CMAKE_SKELETON_DIR: /Users/runner/work/_meta-cache/cmake-skeleton
+      FASTBUILD_TEMP_PATH: /Users/runner/work/_fbuild-tmp
     steps:
       - name: Connect to Tailscale
         if: needs.prepare.outputs.dist_enabled == 'true'
