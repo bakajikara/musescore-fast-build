@@ -866,9 +866,6 @@ jobs:
           SKELETON_POSIX="$(cygpath -u "${CMAKE_SKELETON_DIR}")"
           mkdir -p "$TOOLS_POSIX/bin" "$TOOLS_POSIX/fastbuild" "$FBUILD_POSIX" "$QMLCACHE_POSIX" "$AUTOGEN_POSIX" "$LRELEASE_POSIX" "$SKELETON_POSIX" "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
-          # Clean legacy root-level skeleton files now that skeletons live under per-target subdirs.
-          rm -rf "${SKELETON_POSIX}/skeleton.tar" "${SKELETON_POSIX}/skeleton.hash" "${SKELETON_POSIX}/meta.json" "${SKELETON_POSIX}/install_extras" "${SKELETON_POSIX}/soundfont" "${SKELETON_POSIX}/msvc-extra-files.txt"
-
           cp ./_ci/scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
           cp ./_ci/scripts/cmake_skeleton_cache.py "${RUNNER_TEMP}/cmake_skeleton_cache.py"
           cp ./_ci/scripts/upstream_cmake_configure.py "${RUNNER_TEMP}/upstream_cmake_configure.py"
