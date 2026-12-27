@@ -90,22 +90,6 @@ jobs:
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
 
-  # macOS uses a separate 5-runner pool, so it can run concurrently with Windows/Linux.
-  macos:
-    name: macOS
-    if: ${{ inputs.macos_arm64 || inputs.macos_x86_64 }}
-    uses: ./.github/workflows/build_macos.yml
-    secrets: inherit
-    with:
-      repository: ${{ inputs.repository }}
-      ref: ${{ inputs.ref }}
-      macos_arm64: ${{ inputs.macos_arm64 }}
-      macos_x86_64: ${{ inputs.macos_x86_64 }}
-      nodes: "5"
-      coordinators: "5"
-      clean_cache: ${{ inputs.clean_cache }}
-      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
-
   linux:
     name: Linux
     needs: windows
@@ -123,11 +107,31 @@ jobs:
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
 
+  # macOS concurrency (5) counts toward Total concurrent jobs (20 on Free), so run sequentially.
+  macos:
+    name: macOS
+    needs:
+      - windows
+      - linux
+    if: ${{ !cancelled() && (inputs.macos_arm64 || inputs.macos_x86_64) }}
+    uses: ./.github/workflows/build_macos.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      macos_arm64: ${{ inputs.macos_arm64 }}
+      macos_x86_64: ${{ inputs.macos_x86_64 }}
+      nodes: "5"
+      coordinators: "5"
+      clean_cache: ${{ inputs.clean_cache }}
+      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
+
   utest:
     name: Unit Tests
     needs:
       - windows
       - linux
+      - macos
     if: ${{ !cancelled() && inputs.run_utest }}
     uses: ./.github/workflows/build_linux.yml
     secrets: inherit
@@ -149,6 +153,7 @@ jobs:
     needs:
       - windows
       - linux
+      - macos
       - utest
     if: ${{ !cancelled() && inputs.run_vtest }}
     uses: ./.github/workflows/check_vtest.yml

@@ -121,6 +121,7 @@ concurrency:
 env:
   FASTBUILD_VERSION: "1.21"
   CMAKE_FALLBACK_VERSION: "4.5.2"
+  SOURCE_DATE_EPOCH: "1700000000"
   FASTBUILD_PORT: "31264"
   CONTROL_PORT: "31265"
   ELECTION_PORT: "31266"
@@ -1377,12 +1378,13 @@ jobs:
               --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
           fi
 
+          # Package primary DMG before waiting for secondary cache delta sync so they overlap.
+          package_macos_target "$PRIMARY_TARGET"
+
           if [ "$SHARD_COUNT" -gt 1 ]; then
             echo "=== Primary Phase 4 (${PRIMARY_TARGET}): Waiting briefly for secondary cache delta sync ==="
             python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait --done-file "$CACHE_DONE" --timeout 90 || echo "Warning: timed out waiting for secondary cache delta"
           fi
-
-          package_macos_target "$PRIMARY_TARGET"
 
           # Build extra target (e.g. macos_x86_64 when both arm64 & x86_64 selected) on Primary with all workers.
           if [ -n "$EXTRA_TARGETS_CSV" ]; then

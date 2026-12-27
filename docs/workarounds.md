@@ -57,7 +57,7 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 ## 5. Deterministic Qt `rcc` timestamps (`SOURCE_DATE_EPOCH`)
 
 - **Where**:
-  - `.github/workflows/build_windows.yml` and `.github/workflows/build_linux.yml` (`env.SOURCE_DATE_EPOCH: "1700000000"`)
+  - `.github/workflows/build_windows.yml`, `.github/workflows/build_linux.yml`, and `.github/workflows/build_macos.yml` (`env.SOURCE_DATE_EPOCH: "1700000000"`)
 - **What**:
   - Fixes `SOURCE_DATE_EPOCH` globally for the workflows.
 - **Why**:
@@ -72,7 +72,7 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
   - `scripts/upstream_cmake_configure.py` (`rewrite_cmake_args`, `_normalize_define_arg`)
 - **What**:
   - Pins `aqtsource` and `py7zrversion` to git URLs matching upstream workflows (`aqtinstall#1000`).
-  - Rewrites `-GNinja` to `-G FASTBuild`, strips literal outer `"` characters from Windows `cmd.exe` `-DKEY="VAL"` arguments, and skips `make_appimage.sh` during the Linux configure pass.
+  - Rewrites `-GNinja` to `-G FASTBuild`, strips literal outer `"` characters from Windows `cmd.exe` `-DKEY="VAL"` arguments, overrides `CMAKE_OSX_ARCHITECTURES` to a single arch (`arm64` or `x86_64`) on macOS, and skips `make_appimage.sh` during the Linux configure pass.
 - **When removable**:
   - `aqtsource`/`py7zrversion` can be removed once upstream workflows drop them.
   - Once upstream `musescore/MuseScore#36224` (CMake Presets) merges and removes `ninja_build.sh`, replace the `-GNinja` rewrite path in `scripts/upstream_cmake_configure.py` with `CMakeUserPresets.json` inheritance and remove the legacy `ninja_build.sh` handling cleanly.
@@ -102,4 +102,39 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 - **When removable**:
   - If upstream changes `muse::testing::Environment` static members to function-local statics (Construct-On-First-Use idiom) or CMake's FASTBuild generator preserves exact `target_sources` link order across `ObjectList`s.
 
+## 9. macOS Swift QuickLook extension disabled under FASTBuild (`MUE_BUILD_MACOS_INTEGRATION=OFF`)
 
+- **Where**:
+  - `.github/workflows/build_macos.yml` (`--extra-cmake-arg=-DMUE_BUILD_MACOS_INTEGRATION=OFF` and `package_macos_target`)
+- **What**:
+  - Disables `src/macos_integration` (Finder QuickLook preview `.appex`) during CMake FASTBuild configure, and strips the `.appex` lines from `buildscripts/packaging/macOS/package.sh` before packaging when the `.appex` bundle is absent.
+- **Why**:
+  - CMake's `FASTBuild` generator does not support `enable_language(Swift)` (`Swift language not supported by "FASTBuild" generator`).
+- **When removable**:
+  - Once CMake adds Swift support to the `FASTBuild` generator (or if upstream makes `package.sh` guard `.appex` signing/deployment automatically).
+
+## 10. macOS AppleClang SDK include order & `-Wno-gnu-line-marker`
+
+- **Where**:
+  - `cmd/fbuild-unity-order/main.go` (`sanitizeMacOSCompilerOptions`)
+- **What**:
+  - Strips bare `-isystem/-I <MacOSX.sdk>/usr/include` flags from FASTBuild `.CompilerOptions`.
+  - Injects `-Wno-gnu-line-marker` before `-c` on macOS AppleClang `.CompilerOptions`.
+- **Why**:
+  - CMake's FASTBuild generator passes explicit `-isystem <MacOSX.sdk>/usr/include` (e.g. via `Qt::PrintSupport` → CUPS) ahead of AppleClang's implicit `<MacOSX.sdk>/usr/include/c++/v1`, causing libc++ `<cstddef>`/`<cstdio>` include-order failures.
+  - FASTBuild compiles from a separate preprocessed output containing `# 1 "..." 1 3` GNU line markers, which fails under AppleClang for third-party targets with `-Wpedantic -Werror` (such as `mnxdom`).
+- **When removable**:
+  - When CMake's FASTBuild generator filters implicit SDK `usr/include` paths and FASTBuild/upstream suppresses `-Wgnu-line-marker` during preprocessed compilation.
+
+## 11. macOS Tailscale MagicDNS reset & `HTTPServer.server_bind` reverse-DNS bypass
+
+- **Where**:
+  - `.github/workflows/build_macos.yml` (`args: --accept-dns=false` and `networksetup -setdnsservers Ethernet Empty`)
+  - `scripts/shard_sync.py` and `scripts/elect_coordinator.py` (`ReusableThreadingHTTPServer.server_bind`)
+- **What**:
+  - Disables Tailscale MagicDNS and clears macOS `Ethernet` DNS overrides immediately after `tailscale/github-action@v4`.
+  - Overrides `HTTPServer.server_bind()` to skip `socket.getfqdn()`.
+- **Why**:
+  - `tailscale/github-action@v4` unconditionally runs `networksetup -setdnsservers Ethernet 100.100.100.100` on macOS whenever MagicDNS is enabled on the tailnet, breaking external DNS resolution (`api.github.com`) and stalling reverse-DNS `getfqdn()` lookups during HTTP server startup.
+- **When removable**:
+  - When `tailscale/github-action` respects `--accept-dns=false` on macOS without mutating `Ethernet` DNS settings.
