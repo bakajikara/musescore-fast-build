@@ -225,6 +225,43 @@ sys.exit(0 if idx != "1" else 0)
             self.assertFalse(os.path.exists(dst))
         t.join(timeout=2.0)
 
+    def test_zstd_compressed_file_transfer(self) -> None:
+        import shutil
+        import socket
+
+        if not shutil.which("zstd"):
+            self.skipTest("zstd not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = os.path.join(tmp, "build")
+            os.makedirs(src_dir)
+            payload = (b"ELF-DEBUG-SYMBOL-DATA-0123456789ABCDEF" * 4096)
+            src_file = os.path.join(src_dir, "demo_tests")
+            with open(src_file, "wb") as fh:
+                fh.write(payload)
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = int(s.getsockname()[1])
+
+            state = dtr.QueueCoordinatorState("utest", [{"task_id": 0, "name": "demo"}])
+            server = dtr.start_test_server(port=port, state=state, build_dir=src_dir)
+            try:
+                dst = os.path.join(tmp, "out", "demo_tests")
+                dtr._download_to_file(
+                    "127.0.0.1",
+                    port,
+                    "/file?path=demo_tests&compress=zstd",
+                    dst,
+                    make_exec=True,
+                )
+                with open(dst, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+                self.assertTrue(os.access(dst, os.X_OK))
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
