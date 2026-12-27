@@ -397,6 +397,7 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
           hostname: fbn-mac-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
+          args: --accept-dns=false
 
       - name: Elect Coordinators and assign workers
         id: elect
@@ -413,6 +414,14 @@ jobs:
           BENCHMARK_SECONDS: "0.25"
         run: |
           set -euo pipefail
+
+          # tailscale/github-action@v4 unconditionally points Ethernet DNS to 100.100.100.100
+          # on macOS when MagicDNS is enabled on the tailnet, breaking public DNS resolution.
+          # We only use Tailscale IPv4 addresses directly, so restore DHCP DNS immediately.
+          if [ "$DIST_ENABLED" = "true" ]; then
+            networksetup -setdnsservers Ethernet Empty 2>/dev/null || true
+            networksetup -setsearchdomains Ethernet Empty 2>/dev/null || true
+          fi
 
           # Fetch CI repo tarball directly (much faster than actions/checkout on macOS).
           CI_FETCHED="false"
