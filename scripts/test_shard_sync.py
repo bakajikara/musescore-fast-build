@@ -160,6 +160,26 @@ class TestShardSync(unittest.TestCase):
                 shard_sync.send_shutdown(port)
                 server.server_close()
 
+    def test_wait_for_primary_done_tolerates_transient_poll_blips(self) -> None:
+        from unittest import mock
+
+        responses = [
+            {"ok": True, "done": False},
+            None,
+            None,
+            {"ok": True, "done": False},
+            {"ok": True, "done": True},
+        ]
+        with mock.patch("shard_sync.query_primary_status", side_effect=responses):
+            reason = shard_sync.wait_for_primary_done(
+                primary_ip="127.0.0.1",
+                port=31265,
+                poll_sec=0.01,
+                timeout_sec=2.0,
+            )
+        self.assertEqual(reason, "done:control_done")
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -757,19 +757,23 @@ def wait_for_primary_done(
     start = time.monotonic()
     deadline = start + timeout_sec
     seen_server = False
+    consecutive_misses = 0
     last_api_check = 0.0
 
     while time.monotonic() < deadline:
         if primary_ip:
             status = query_primary_status(primary_ip, port)
             if status is not None:
+                consecutive_misses = 0
                 if not seen_server:
                     seen_server = True
                     print(f"Connected to Primary control server at {primary_ip}:{port}", flush=True)
                 if status.get("done"):
                     return "done:control_done"
             elif seen_server:
-                return "done:control_closed"
+                consecutive_misses += 1
+                if consecutive_misses >= 5:
+                    return "done:control_closed"
 
         now = time.monotonic()
         if not seen_server and build_job_name and (now - last_api_check) >= api_poll_sec:

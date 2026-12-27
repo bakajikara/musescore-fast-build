@@ -343,6 +343,9 @@ def start_test_server(
             self.wfile.write(body)
 
         def _send_file(self, file_path: str) -> None:
+            if state.done_event.is_set():
+                self._send_json(410, {"done": True})
+                return
             if not file_path or not os.path.isfile(file_path):
                 self._send_json(404, {"error": "file not found"})
                 return
@@ -483,12 +486,18 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
         resp = conn.getresponse()
         if resp.status != 200:
             raise RuntimeError(f"GET {path} failed with HTTP {resp.status}")
+        length_header = resp.getheader("Content-Length")
+        expected_len = int(length_header) if length_header and length_header.isdigit() else -1
+        written = 0
         with open(tmp_path, "wb") as out_fh:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
                 out_fh.write(chunk)
+                written += len(chunk)
+        if expected_len >= 0 and written != expected_len:
+            raise http.client.IncompleteRead(b"", max(0, expected_len - written))
         if make_exec:
             os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, dest_path)
@@ -1242,7 +1251,15 @@ def _run_worker(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="vtest-worker-app-") as app_tmp:
         appimage_dst = os.path.join(app_tmp, "MuseScore-Studio-vtest.AppImage")
         t0 = time.monotonic()
-        _download_to_file(args.primary_ip, args.port, "/appimage", appimage_dst, make_exec=True)
+        try:
+            _download_to_file(args.primary_ip, args.port, "/appimage", appimage_dst, make_exec=True)
+        except (OSError, http.client.HTTPException, RuntimeError) as exc:
+            print(
+                f"Primary test server stopped during AppImage download ({exc}); "
+                "all vtest tasks likely already completed — exiting cleanly.",
+                flush=True,
+            )
+            return 0
         mscore_bin = _extract_appimage(appimage_dst, app_tmp)
         print(f"Fetched and extracted vtest AppImage in {time.monotonic() - t0:.2f}s", flush=True)
         _run_vtest_worker_pool(

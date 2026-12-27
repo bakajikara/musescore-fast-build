@@ -189,6 +189,43 @@ sys.exit(0 if idx != "1" else 0)
             self.assertIn("diff-1.diff.png", html)
             self.assertIn("diff-1.diff.gif", html)
 
+    def test_download_to_file_rejects_truncated_body(self) -> None:
+        import http.client
+        import socket
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = int(srv.getsockname()[1])
+        srv.listen(1)
+
+        def serve_truncated() -> None:
+            conn, _ = srv.accept()
+            try:
+                conn.recv(4096)
+                header = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/octet-stream\r\n"
+                    b"Content-Length: 1000\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                conn.sendall(header + (b"A" * 100))
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=serve_truncated, daemon=True)
+        t.start()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "truncated.AppImage")
+            with self.assertRaises(http.client.IncompleteRead):
+                dtr._download_to_file("127.0.0.1", port, "/appimage", dst, make_exec=True)
+            self.assertFalse(os.path.exists(dst))
+        t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
