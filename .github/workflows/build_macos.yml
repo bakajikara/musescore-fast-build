@@ -239,14 +239,15 @@ jobs:
 
           # Discover git submodules (excluding dev-docs).
           GITMODULES=$(gh api "repos/${TARGET_REPO}/contents/.gitmodules?ref=${COMMIT_SHA}" --jq '.content' | base64 -d 2>/dev/null || true)
-          SUBMODULES_JSON=$(python3 - "$TARGET_REPO" "$COMMIT_SHA" <<'PY' <<< "$GITMODULES"
+          SUBMODULES_JSON=$(GITMODULES="$GITMODULES" python3 - "$TARGET_REPO" "$COMMIT_SHA" <<'PY'
           import json
+          import os
           import re
           import subprocess
           import sys
 
           target_repo, commit_sha = sys.argv[1], sys.argv[2]
-          text = sys.stdin.read()
+          text = os.environ.get("GITMODULES", "")
           subs = []
           cur = {}
           for raw in text.splitlines():
