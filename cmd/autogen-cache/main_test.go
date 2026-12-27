@@ -28,6 +28,8 @@ import json, os, sys
 info = json.load(open(sys.argv[1]))
 bdir = info["BUILD_DIR"]
 os.makedirs(os.path.join(bdir, "EWIEGA46WW"), exist_ok=True)
+os.makedirs(os.path.join(bdir, "include"), exist_ok=True)
+os.makedirs(os.path.join(bdir, "empty_subdir"), exist_ok=True)
 with open(os.path.join(bdir, "mocs_compilation.cpp"), "w") as fh:
     fh.write("// generated moc\n")
 with open(os.path.join(bdir, "EWIEGA46WW", "moc_widget.cpp.json"), "w") as fh:
@@ -154,3 +156,63 @@ func TestAutogenCacheHitMissAndExtraDepInvalidation(t *testing.T) {
     t.Fatalf("expected header change to trigger cache miss (3 runs), got %d", runCount())
   }
 }
+
+func TestAutogenCachePreservesEmptyDirectories(t *testing.T) {
+  tmpDir := t.TempDir()
+  cacheDir := filepath.Join(tmpDir, "cache")
+  statsFile := filepath.Join(tmpDir, "stats.log")
+  countFile := filepath.Join(tmpDir, "runs.txt")
+  fakeCMake := writeFakeCMakeAutogen(t, tmpDir, countFile)
+
+  buildDir := filepath.Join(tmpDir, "build", "demo_autogen")
+  includeDir := filepath.Join(buildDir, "include")
+  infoPath := filepath.Join(tmpDir, "build", "AutogenInfo.json")
+  if err := os.MkdirAll(filepath.Dir(infoPath), 0755); err != nil {
+    t.Fatal(err)
+  }
+
+  infoObj := map[string]any{
+    "BUILD_DIR":   buildDir,
+    "INCLUDE_DIR": includeDir,
+    "DEP_FILE":    filepath.Join(buildDir, "deps"),
+    "HEADERS":     [][]any{},
+    "SOURCES":     [][]any{},
+  }
+  infoBytes, err := json.Marshal(infoObj)
+  if err != nil {
+    t.Fatal(err)
+  }
+  if err := os.WriteFile(infoPath, infoBytes, 0644); err != nil {
+    t.Fatal(err)
+  }
+
+  cfg := config{
+    cacheDir:  cacheDir,
+    statsFile: statsFile,
+    mocHash:   "moc-v6.11.2",
+    uicHash:   "uic-v6.11.2",
+  }
+  args := []string{"-E", "cmake_autogen", infoPath, "RelWithDebInfo"}
+
+  if code := execute(cfg, fakeCMake, args); code != 0 {
+    t.Fatalf("first run failed with exit %d", code)
+  }
+
+  // Wipe buildDir and restore from cache: include/ and empty subdirs must exist.
+  if err := os.RemoveAll(buildDir); err != nil {
+    t.Fatal(err)
+  }
+  if code := execute(cfg, fakeCMake, args); code != 0 {
+    t.Fatalf("cached run failed with exit %d", code)
+  }
+
+  // POSIX kernels traverse include/ before resolving ".."; moc --collect-json relies on this path.
+  traversedPath := buildDir + "/include/../EWIEGA46WW/moc_widget.cpp.json"
+  if _, err := os.ReadFile(traversedPath); err != nil {
+    t.Fatalf("POSIX traversal through include/.. failed after restore: %v", err)
+  }
+  if st, err := os.Stat(filepath.Join(buildDir, "empty_subdir")); err != nil || !st.IsDir() {
+    t.Fatalf("empty_subdir was not preserved after restore: err=%v", err)
+  }
+}
+

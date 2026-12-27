@@ -211,6 +211,7 @@ env:
   FBUILD_DELTA_REL_DIR: /home/runner/work/_fbuild-delta-rel
   FBUILD_CACHE_DBG_DIR: /home/runner/work/_fbuild-cache-dbg
   FBUILD_DELTA_DBG_DIR: /home/runner/work/_fbuild-delta-dbg
+  APT_CACHE_DIR: /home/runner/work/_apt-cache
   FASTBUILD_TEMP_PATH: /home/runner/work/_fbtmp
   FASTBUILD_VERSION: "1.21"
   CMAKE_FALLBACK_VERSION: "4.5.2"
@@ -895,6 +896,16 @@ jobs:
             meta-linux-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
             meta-linux-qt${{ needs.prepare.outputs.qt_version }}-
 
+      - name: Restore apt archive cache
+        id: restore-apt
+        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.APT_CACHE_DIR }}
+          key: apt-linux-ubuntu2404-
+          restore-keys: |
+            apt-linux-ubuntu2404-
+
       - name: Download custom vtest reference PNG artifact
         if: steps.elect.outputs.is_primary == 'true' && inputs.vtest_reference_artifact != ''
         uses: actions/download-artifact@v4
@@ -907,6 +918,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RESTORE_APT_KEY: ${{ steps.restore-apt.outputs.cache-matched-key }}
           TARGET_REPO: ${{ needs.prepare.outputs.repository }}
           TARGET_REF: ${{ needs.prepare.outputs.ref }}
           COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
@@ -1029,7 +1041,17 @@ jobs:
             return 1
           }
 
-          # 0) Refresh apt metadata concurrently with tarball downloads.
+          # 0) Point apt at the cached .deb archive directory and refresh metadata concurrently.
+          mkdir -p "${APT_CACHE_DIR}/partial"
+          sudo chmod 1777 "${APT_CACHE_DIR}" "${APT_CACHE_DIR}/partial"
+          sudo tee /etc/apt/apt.conf.d/99-ci-cache.conf >/dev/null <<EOF
+          Dir::Cache::archives "${APT_CACHE_DIR}";
+          APT::Keep-Downloaded-Packages "true";
+          Acquire::Retries "3";
+          Acquire::http::Timeout "20";
+          Acquire::https::Timeout "20";
+          EOF
+          APT_DEBS_BEFORE=$(find "$APT_CACHE_DIR" -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l | tr -d ' ')
           sudo apt-get update -qq &
           PID_APT_UPD=$!
 
@@ -1320,7 +1342,7 @@ jobs:
             libfontconfig1
             libdbus-1-3
           )
-          if [ "$RUN_VTEST" = "true" ]; then
+          if [ "$IS_PRIMARY" = "true" ] && [ "$RUN_VTEST" = "true" ]; then
             EXTRA_APT_PKGS+=(imagemagick)
           fi
 
@@ -1330,6 +1352,16 @@ jobs:
           fi
           bash ./buildscripts/ci/linux/setup.sh "${SETUP_ARGS[@]}"
           sudo apt-get install -y --no-install-recommends "${EXTRA_APT_PKGS[@]}"
+
+          APT_DEBS_AFTER=$(find "$APT_CACHE_DIR" -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l | tr -d ' ')
+          APT_CACHE_UPDATED="false"
+          if [ "$IS_PRIMARY" = "true" ] && { [ -z "$RESTORE_APT_KEY" ] || [ "$APT_DEBS_AFTER" -gt "$APT_DEBS_BEFORE" ]; }; then
+            sudo apt-get autoclean -qq || true
+            sudo rm -rf "${APT_CACHE_DIR}/partial" "${APT_CACHE_DIR}/lock"
+            sudo chmod -R a+rX "$APT_CACHE_DIR"
+            APT_CACHE_UPDATED="true"
+            echo "Apt archive cache updated: ${APT_DEBS_BEFORE} -> ${APT_DEBS_AFTER} .deb files"
+          fi
 
           wait "$PID_TOOLS"
           if [ -n "$PID_SKEL" ]; then
@@ -1463,6 +1495,7 @@ jobs:
             echo "FBUILD_REL_COUNT_BEFORE=${FBUILD_REL_BEFORE}"
             echo "FBUILD_DBG_COUNT_BEFORE=${FBUILD_DBG_BEFORE}"
             echo "TOOLS_UPDATED=${TOOLS_UPDATED}"
+            echo "APT_CACHE_UPDATED=${APT_CACHE_UPDATED}"
             echo "SKELETON_PRE_EXTRACTED=${SKELETON_PRE_EXTRACTED}"
             echo "SF_VERSION_BEFORE=${SF_VERSION_BEFORE}"
           } >> "$GITHUB_ENV"
@@ -2263,3 +2296,10 @@ jobs:
         with:
           path: ${{ env.META_CACHE_DIR }}
           key: meta-linux-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+
+      - name: Save apt archive cache
+        if: steps.elect.outputs.is_primary == 'true' && always() && env.APT_CACHE_UPDATED == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.APT_CACHE_DIR }}
+          key: apt-linux-ubuntu2404-${{ github.run_id }}-${{ github.run_attempt }}

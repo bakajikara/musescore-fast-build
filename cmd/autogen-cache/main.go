@@ -23,6 +23,7 @@ const cacheFormatVersion = "autogen-cache-v1"
 
 type autogenInfo struct {
   BuildDir          string          `json:"BUILD_DIR"`
+  IncludeDir        string          `json:"INCLUDE_DIR"`
   DepFile           string          `json:"DEP_FILE"`
   ParseCacheFile    string          `json:"PARSE_CACHE_FILE"`
   SettingsFile      string          `json:"SETTINGS_FILE"`
@@ -305,6 +306,11 @@ func restoreFromCache(cfg config, key string, info autogenInfo) bool {
   if err := os.MkdirAll(info.BuildDir, 0755); err != nil {
     return false
   }
+  if info.IncludeDir != "" {
+    if err := os.MkdirAll(info.IncludeDir, 0755); err != nil {
+      return false
+    }
+  }
 
   extraTargets := map[string]string{
     "__extra__/depfile":    info.DepFile,
@@ -320,6 +326,19 @@ func restoreFromCache(cfg config, key string, info autogenInfo) bool {
     }
     if err != nil {
       return false
+    }
+    if hdr.Typeflag == tar.TypeDir {
+      rel := filepath.FromSlash(strings.TrimSuffix(hdr.Name, "/"))
+      if rel == "" || rel == "." {
+        continue
+      }
+      if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
+        return false
+      }
+      if err := os.MkdirAll(filepath.Join(info.BuildDir, rel), 0755); err != nil {
+        return false
+      }
+      continue
     }
     if hdr.Typeflag != tar.TypeReg {
       continue
@@ -539,12 +558,24 @@ func storeToCache(
     if werr != nil {
       return werr
     }
-    if !fi.Mode().IsRegular() {
-      return nil
-    }
     rel, err := filepath.Rel(buildAbs, path)
     if err != nil {
       return err
+    }
+    if fi.IsDir() {
+      if rel == "." {
+        return nil
+      }
+      dirHdr := &tar.Header{
+        Name:     filepath.ToSlash(rel) + "/",
+        Typeflag: tar.TypeDir,
+        Mode:     0755,
+        ModTime:  time.Unix(1700000000, 0),
+      }
+      return tw.WriteHeader(dirHdr)
+    }
+    if !fi.Mode().IsRegular() {
+      return nil
     }
     return addFileToTar(tw, path, filepath.ToSlash(rel))
   })
