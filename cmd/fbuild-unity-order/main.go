@@ -154,7 +154,7 @@ func main() {
   lreleasePendingOut := flag.String("lrelease-pending-out", "", "optional path to write JSON manifest of cache-missed .qm targets to store after build")
   reuseLibsFrom := flag.String("reuse-libs-from", "", "optional previous sibling build directory to reuse unchanged static libraries and standalone objects from")
   reuseRepoRoot := flag.String("reuse-repo-root", "", "optional repository root for transitive header scanning when -reuse-libs-from is set")
-  clangNoRewriteIncludes := flag.Bool("clang-no-rewrite-includes", false, "set .ClangRewriteIncludes = false on C/C++/ObjC Compiler() blocks so unused #define changes do not bust cache")
+  clangNoRewriteIncludes := flag.Bool("clang-no-rewrite-includes", false, "set .ClangRewriteIncludes = false on Compiler_C/Compiler_CXX while keeping -frewrite-includes for Objective-C(++)")
   flag.Parse()
 
   if flag.NArg() != 1 {
@@ -520,6 +520,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   var lreleasePendingList []lreleasePending
   totalLibraries := 0
   stubbedRemoteLibs := 0
+  hasRewriteCompiler := make(map[string]bool)
 
   for i := 0; i < len(afterPass2); {
     if opts.workerConnectionLimit > 0 && updatedSettings == 0 && settingsStartRe.MatchString(afterPass2[i]) {
@@ -535,12 +536,14 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     }
 
     if cm := compilerStartRe.FindStringSubmatch(afterPass2[i]); cm != nil {
+      compIndent := cm[1]
       compName := cm[2]
       blockEnd, err := findBlockEnd(afterPass2, i+1)
       if err != nil {
         return rewriteResult{}, fmt.Errorf("Compiler(%s) at line %d: %w", compName, i+1, err)
       }
       isNativeCompiler := compName == "Compiler_C" || compName == "Compiler_CXX" || compName == "Compiler_OBJC" || compName == "Compiler_OBJCXX"
+      isCOrCXXCompiler := compName == "Compiler_C" || compName == "Compiler_CXX"
       block := afterPass2[i : blockEnd+1]
       if isNativeCompiler && len(opts.msvcExtraFiles) > 0 {
         rewritten, err := rewriteCompilerExtraFiles(block, opts.msvcExtraFiles)
@@ -550,10 +553,20 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
         updatedMSVC++
         block = rewritten
       }
-      if isNativeCompiler && opts.clangNoRewriteIncludes {
+      var rewriteClone []string
+      if isCOrCXXCompiler && opts.clangNoRewriteIncludes {
+        // Clone C/C++ compiler with -frewrite-includes enabled so Objective-C(++) files
+        // compiled via Compiler_C/Compiler_CXX (e.g. vst3sdk module_mac.mm with -fobjc-arc)
+        // keep Clang's rewrite-includes preprocessing.
+        rewriteClone = cloneCompilerBlock(block, compIndent, compName+"_Rewrite")
+        rewriteClone = rewriteCompilerBoolProp(rewriteClone, "ClangRewriteIncludes", true)
+        hasRewriteCompiler[compName] = true
         block = rewriteCompilerBoolProp(block, "ClangRewriteIncludes", false)
       }
       output = append(output, block...)
+      if len(rewriteClone) > 0 {
+        output = append(output, rewriteClone...)
+      }
       i = blockEnd + 1
       continue
     }
@@ -570,16 +583,26 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
         i = blockEnd + 1
         continue
       }
-      if opts.decoupleCompileLibs {
+      if opts.decoupleCompileLibs || opts.clangNoRewriteIncludes {
         blockEnd, err := findBlockEnd(afterPass2, i+1)
         if err != nil {
           return rewriteResult{}, fmt.Errorf("ObjectList at line %d: %w", i+1, err)
         }
-        rewritten, decoupled, err := decoupleObjectListPreBuildDeps(afterPass2[i:blockEnd+1], i, graph)
-        if err != nil {
-          return rewriteResult{}, err
+        rewritten := afterPass2[i : blockEnd+1]
+        if opts.decoupleCompileLibs {
+          var decoupled int
+          rewritten, decoupled, err = decoupleObjectListPreBuildDeps(rewritten, i, graph)
+          if err != nil {
+            return rewriteResult{}, err
+          }
+          decoupledDeps += decoupled
         }
-        decoupledDeps += decoupled
+        if opts.clangNoRewriteIncludes {
+          rewritten, err = rewriteObjCCompilerIfNeeded(rewritten, hasRewriteCompiler)
+          if err != nil {
+            return rewriteResult{}, fmt.Errorf("ObjectList(%s): %w", objName, err)
+          }
+        }
         output = append(output, rewritten...)
         i = blockEnd + 1
         continue
@@ -599,25 +622,35 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
         i = blockEnd + 1
         continue
       }
-      if opts.decoupleCompileLibs {
+      if opts.decoupleCompileLibs || opts.clangNoRewriteIncludes {
         blockEnd, err := findBlockEnd(afterPass2, i+1)
         if err != nil {
           return rewriteResult{}, fmt.Errorf("Library at line %d: %w", i+1, err)
         }
         // On Primary in multi-coordinator mode, replace remote-shard static libraries
         // with file-path Aliases so Phase 3 links the uploaded .lib files directly.
-        if shardCount > 1 && shardIndex == 1 && plan.remoteLibs[libName] {
+        if opts.decoupleCompileLibs && shardCount > 1 && shardIndex == 1 && plan.remoteLibs[libName] {
           libOut := plan.libOutput[libName]
           output = append(output, formatAliasBlock(libIndent, libName, []string{libOut})...)
           stubbedRemoteLibs++
           i = blockEnd + 1
           continue
         }
-        rewritten, decoupled, err := decoupleObjectListPreBuildDeps(afterPass2[i:blockEnd+1], i, graph)
-        if err != nil {
-          return rewriteResult{}, err
+        rewritten := afterPass2[i : blockEnd+1]
+        if opts.decoupleCompileLibs {
+          var decoupled int
+          rewritten, decoupled, err = decoupleObjectListPreBuildDeps(rewritten, i, graph)
+          if err != nil {
+            return rewriteResult{}, err
+          }
+          decoupledDeps += decoupled
         }
-        decoupledDeps += decoupled
+        if opts.clangNoRewriteIncludes {
+          rewritten, err = rewriteObjCCompilerIfNeeded(rewritten, hasRewriteCompiler)
+          if err != nil {
+            return rewriteResult{}, fmt.Errorf("Library(%s): %w", libName, err)
+          }
+        }
         output = append(output, rewritten...)
         i = blockEnd + 1
         continue
@@ -2645,6 +2678,67 @@ func rewriteCompilerBoolProp(blockLines []string, prop string, val bool) []strin
   result = append(result, propLine)
   result = append(result, out[insertPos:]...)
   return result
+}
+
+func cloneCompilerBlock(blockLines []string, indent string, newName string) []string {
+  cloned := make([]string, len(blockLines))
+  copy(cloned, blockLines)
+  if len(cloned) > 0 {
+    cloned[0] = fmt.Sprintf("%sCompiler( '%s' )", indent, newName)
+  }
+  return cloned
+}
+
+func isObjCSourcePath(path string) bool {
+  lower := strings.ToLower(strings.TrimSpace(path))
+  return strings.HasSuffix(lower, ".m") || strings.HasSuffix(lower, ".mm")
+}
+
+func blockUsesObjC(blockLines []string) (bool, error) {
+  for _, line := range blockLines {
+    if strings.Contains(line, ".CompilerOptions") {
+      if strings.Contains(line, "-fobjc-arc") || strings.Contains(line, "-x objective-c") {
+        return true, nil
+      }
+    }
+  }
+  if single := parseStringPropFromBlock(blockLines, "CompilerInputFiles"); single != "" {
+    if isObjCSourcePath(single) {
+      return true, nil
+    }
+  }
+  files, err := parseArrayPropFromBlock(blockLines, "CompilerInputFiles")
+  if err != nil {
+    return false, err
+  }
+  for _, f := range files {
+    if isObjCSourcePath(f) {
+      return true, nil
+    }
+  }
+  return false, nil
+}
+
+func rewriteObjCCompilerIfNeeded(blockLines []string, hasRewriteCompiler map[string]bool) ([]string, error) {
+  comp := parseStringPropFromBlock(blockLines, "Compiler")
+  if comp == "" || !hasRewriteCompiler[comp] {
+    return blockLines, nil
+  }
+  usesObjC, err := blockUsesObjC(blockLines)
+  if err != nil || !usesObjC {
+    return blockLines, err
+  }
+  targetComp := comp + "_Rewrite"
+  out := make([]string, len(blockLines))
+  copy(out, blockLines)
+  for i, line := range out {
+    if sm := assignStrRe.FindStringSubmatch(line); sm != nil && sm[1] == "Compiler" {
+      indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+      out[i] = line[:indentLen] + ".Compiler = '" + targetComp + "'"
+      break
+    }
+  }
+  return out, nil
 }
 
 func rewriteCompilerExtraFiles(blockLines []string, extraFiles []string) ([]string, error) {
