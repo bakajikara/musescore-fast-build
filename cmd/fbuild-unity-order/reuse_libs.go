@@ -124,7 +124,8 @@ func buildReusePlan(
   plan.changedWholeHdrs = changedWholeHdrs
 
   changedMacroRe := compileWordSetRegex(changedMacros)
-  changedBatContents := collectChangedBatchContents(curBuildDir, diffRes.changedRel)
+  changedBatFiles := collectChangedBatchFiles(curBuildDir, diffRes.changedRel)
+  prevBatCache := make(map[string][]changedBatFile)
 
   taintedHeaders, err := computeTaintedHeaders(
     diffRes.changedWholeHeaderBases,
@@ -236,12 +237,16 @@ func buildReusePlan(
             return reason
           }
           baseLow := strings.ToLower(pathBase(rel))
-          for _, batText := range changedBatContents {
-            if strings.Contains(batText, baseLow) {
-              reason := "changedBat:" + pathBase(rel)
-              includeScanCache[normKey] = reason
-              return reason
+          for _, bat := range changedBatFiles {
+            if !strings.Contains(bat.contentLow, baseLow) {
+              continue
             }
+            if isEquivalentBatchInPrev(bat, baseLow, prevBuildDir, prevDisk, prevBatCache) {
+              continue
+            }
+            reason := "changedBat:" + pathBase(rel)
+            includeScanCache[normKey] = reason
+            return reason
           }
         }
         if isRegularFile(prevDisk) && isFileContentTainted(prevDisk) {
@@ -924,19 +929,205 @@ func compileWordSetRegex(words []string) *regexp.Regexp {
   return regexp.MustCompile(`\b(?:` + strings.Join(quoted, "|") + `)\b`)
 }
 
-func collectChangedBatchContents(curBuildDir string, changedGenRel map[string]bool) []string {
-  var contents []string
+type changedBatFile struct {
+  relDir     string
+  relSlash   string
+  content    string
+  contentLow string
+}
+
+var (
+  foreignTypesArgRe = regexp.MustCompile(`(?i)"?--foreign-types=([^"\s]+)"?`)
+  fbuildDummyOutRe  = regexp.MustCompile(`(?i)cc-[0-9a-f]+\.fbuild-cc-out`)
+)
+
+func collectChangedBatchFiles(curBuildDir string, changedGenRel map[string]bool) []changedBatFile {
+  hasBat := false
   for relLow := range changedGenRel {
-    if !strings.HasSuffix(relLow, ".bat") && !strings.HasSuffix(relLow, ".cmd") {
-      continue
+    if strings.HasSuffix(relLow, ".bat") || strings.HasSuffix(relLow, ".cmd") {
+      hasBat = true
+      break
     }
-    raw, err := os.ReadFile(filepath.Join(curBuildDir, filepath.FromSlash(relLow)))
-    if err != nil {
-      continue
-    }
-    contents = append(contents, strings.ToLower(string(raw)))
   }
-  return contents
+  if !hasBat {
+    return nil
+  }
+
+  absCur, err := filepath.Abs(curBuildDir)
+  if err != nil {
+    return nil
+  }
+
+  var files []changedBatFile
+  _ = filepath.WalkDir(absCur, func(walkPath string, d os.DirEntry, walkErr error) error {
+    if walkErr != nil {
+      return nil
+    }
+    name := d.Name()
+    if d.IsDir() {
+      if name == "CMakeFiles" || name == "CMakeScratch" || name == "CMakeTmp" || strings.HasSuffix(name, "_autogen") {
+        return filepath.SkipDir
+      }
+      return nil
+    }
+    lowName := strings.ToLower(name)
+    if !strings.HasSuffix(lowName, ".bat") && !strings.HasSuffix(lowName, ".cmd") {
+      return nil
+    }
+    rel, err := filepath.Rel(absCur, walkPath)
+    if err != nil {
+      return nil
+    }
+    relSlash := filepath.ToSlash(rel)
+    if !changedGenRel[strings.ToLower(relSlash)] {
+      return nil
+    }
+    raw, err := os.ReadFile(walkPath)
+    if err != nil {
+      return nil
+    }
+    text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+    files = append(files, changedBatFile{
+      relDir:     filepath.Dir(rel),
+      relSlash:   relSlash,
+      content:    text,
+      contentLow: strings.ToLower(text),
+    })
+    return nil
+  })
+  return files
+}
+
+func isEquivalentBatchInPrev(
+  curBat changedBatFile,
+  targetBaseLow string,
+  prevBuildDir string,
+  prevGenFile string,
+  prevBatCache map[string][]changedBatFile,
+) bool {
+  dirKey := strings.ToLower(filepath.ToSlash(curBat.relDir))
+  prevBats, loaded := prevBatCache[dirKey]
+  if !loaded {
+    prevDir := filepath.Join(prevBuildDir, curBat.relDir)
+    entries, err := os.ReadDir(prevDir)
+    if err == nil {
+      for _, ent := range entries {
+        if ent.IsDir() {
+          continue
+        }
+        lowName := strings.ToLower(ent.Name())
+        if !strings.HasSuffix(lowName, ".bat") && !strings.HasSuffix(lowName, ".cmd") {
+          continue
+        }
+        raw, err := os.ReadFile(filepath.Join(prevDir, ent.Name()))
+        if err != nil {
+          continue
+        }
+        text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+        prevBats = append(prevBats, changedBatFile{
+          relDir:     curBat.relDir,
+          relSlash:   filepath.ToSlash(filepath.Join(curBat.relDir, ent.Name())),
+          content:    text,
+          contentLow: strings.ToLower(text),
+        })
+      }
+    }
+    prevBatCache[dirKey] = prevBats
+  }
+
+  for _, prevBat := range prevBats {
+    if !strings.Contains(prevBat.contentLow, targetBaseLow) {
+      continue
+    }
+    if batchScriptsEquivalentIgnoringForeignTypes(curBat.content, prevBat.content, prevGenFile) {
+      return true
+    }
+  }
+  return false
+}
+
+func batchScriptsEquivalentIgnoringForeignTypes(curText string, prevText string, prevGenFile string) bool {
+  if strings.TrimSpace(curText) == strings.TrimSpace(prevText) {
+    return true
+  }
+
+  normalizeBat := func(s string) string {
+    s = foreignTypesArgRe.ReplaceAllString(s, "--foreign-types=<REDACTED>")
+    s = fbuildDummyOutRe.ReplaceAllString(s, "cc-<HASH>.fbuild-cc-out")
+    return strings.TrimSpace(s)
+  }
+  if normalizeBat(curText) != normalizeBat(prevText) {
+    return false
+  }
+
+  // Extract foreign-type JSON lists and verify none of the differing modules are referenced
+  // in the generated registration source file from the previous build.
+  curForeign := extractForeignTypeSet(curText)
+  prevForeign := extractForeignTypeSet(prevText)
+  var diffStems []string
+  for item := range curForeign {
+    if !prevForeign[item] {
+      diffStems = append(diffStems, foreignMetaStem(item))
+    }
+  }
+  for item := range prevForeign {
+    if !curForeign[item] {
+      diffStems = append(diffStems, foreignMetaStem(item))
+    }
+  }
+  if len(diffStems) == 0 {
+    return true
+  }
+
+  prevGenBytes, err := os.ReadFile(prevGenFile)
+  if err != nil {
+    return false
+  }
+  prevGenLow := strings.ToLower(string(prevGenBytes))
+  for _, stem := range diffStems {
+    if stem == "" {
+      return false
+    }
+    if strings.Contains(prevGenLow, stem) {
+      return false
+    }
+  }
+  return true
+}
+
+func extractForeignTypeSet(batText string) map[string]bool {
+  out := make(map[string]bool)
+  for _, m := range foreignTypesArgRe.FindAllStringSubmatch(batText, -1) {
+    parts := strings.FieldsFunc(m[1], func(r rune) bool {
+      return r == ',' || r == ';'
+    })
+    for _, item := range parts {
+      cleaned := strings.ToLower(strings.TrimSpace(strings.Trim(item, "\"'")))
+      if cleaned != "" {
+        out[cleaned] = true
+      }
+    }
+  }
+  return out
+}
+
+func foreignMetaStem(metaPath string) string {
+  base := strings.ToLower(pathBase(metaPath))
+  for _, suffix := range []string{
+    "_relwithdebinfo_metatypes.json",
+    "_release_metatypes.json",
+    "_debug_metatypes.json",
+    "_minsizerel_metatypes.json",
+    "_metatypes.json",
+    ".json",
+  } {
+    if strings.HasSuffix(base, suffix) {
+      base = strings.TrimSuffix(base, suffix)
+      break
+    }
+  }
+  base = strings.TrimPrefix(base, "qt6")
+  return base
 }
 
 func execArgsReferenceChangedFile(args string, curBuildDir string, changedGenRel map[string]bool) bool {

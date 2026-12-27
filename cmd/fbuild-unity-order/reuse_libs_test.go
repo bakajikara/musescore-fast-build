@@ -264,6 +264,101 @@ func TestReuseWithRelativeBffDirAndMixedPaths(t *testing.T) {
   }
 }
 
+func TestReuseBatchEquivalenceForQmlTypeRegistrar(t *testing.T) {
+  root := t.TempDir()
+  curDir := filepath.Join(root, "build.release")
+  prevDir := filepath.Join(root, "build.release.prev")
+
+  cleanTypeReg := filepath.Join(curDir, "src", "engraving", "engraving_qml_qmltyperegistrations.cpp")
+  usedTypeReg := filepath.Join(curDir, "src", "appshell", "appshell_qml_qmltyperegistrations.cpp")
+  flagTypeReg := filepath.Join(curDir, "src", "custom", "custom_qml_qmltyperegistrations.cpp")
+
+  writeTestFile(t, filepath.Join(prevDir, "src", "engraving", "engraving_qml_qmltyperegistrations.cpp"), "void qml_register_types_MuseScore_Engraving() {}\n")
+  writeTestFile(t, filepath.Join(prevDir, "src", "appshell", "appshell_qml_qmltyperegistrations.cpp"), "#include \"muse_update_model.h\"\nvoid qml_register_types_MuseScore_AppShell() {}\n")
+  writeTestFile(t, filepath.Join(prevDir, "src", "custom", "custom_qml_qmltyperegistrations.cpp"), "void qml_register_types_MuseScore_Custom() {}\n")
+
+  // Renamed cc-<hash>.bat where only --foreign-types removes unused muse_update_metatypes.json.
+  writeTestFile(t, filepath.Join(prevDir, "cc-1111aaaa.bat"), "qmltyperegistrar.exe --foreign-types=qt6muse_ui_relwithdebinfo_metatypes.json,qt6muse_update_relwithdebinfo_metatypes.json -o engraving_qml_qmltyperegistrations.cpp\ntype nul > _fbuild_dummy/cc-1111aaaa.fbuild-cc-out\n")
+  writeTestFile(t, filepath.Join(curDir, "cc-2222bbbb.bat"), "qmltyperegistrar.exe --foreign-types=qt6muse_ui_relwithdebinfo_metatypes.json -o engraving_qml_qmltyperegistrations.cpp\ntype nul > _fbuild_dummy/cc-2222bbbb.fbuild-cc-out\n")
+
+  // Renamed cc-<hash>.bat removing muse_update when generated file actually references muse_update.
+  writeTestFile(t, filepath.Join(prevDir, "cc-3333aaaa.bat"), "qmltyperegistrar.exe --foreign-types=qt6muse_ui_relwithdebinfo_metatypes.json,qt6muse_update_relwithdebinfo_metatypes.json -o appshell_qml_qmltyperegistrations.cpp\n")
+  writeTestFile(t, filepath.Join(curDir, "cc-4444bbbb.bat"), "qmltyperegistrar.exe --foreign-types=qt6muse_ui_relwithdebinfo_metatypes.json -o appshell_qml_qmltyperegistrations.cpp\n")
+
+  // Batch script with a non-foreign-types flag change must stay rejected.
+  writeTestFile(t, filepath.Join(prevDir, "cc-5555aaaa.bat"), "qmltyperegistrar.exe --major-version=4 -o custom_qml_qmltyperegistrations.cpp\n")
+  writeTestFile(t, filepath.Join(curDir, "cc-6666bbbb.bat"), "qmltyperegistrar.exe --major-version=5 -o custom_qml_qmltyperegistrations.cpp\n")
+
+  writeTestFile(t, filepath.Join(prevDir, "src", "engraving", "engraving_qml.lib"), "ENGRAVING_QML")
+  writeTestFile(t, filepath.Join(prevDir, "src", "appshell", "appshell_qml.lib"), "APPSHELL_QML")
+  writeTestFile(t, filepath.Join(prevDir, "src", "custom", "custom_qml.lib"), "CUSTOM_QML")
+
+  bff := strings.Join([]string{
+    "  ObjectList( 'engraving_qml-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "engraving")) + "'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(cleanTypeReg) + "' }",
+    "  }",
+    "  Library( 'engraving_qml' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "engraving", "engraving_qml.lib")) + "'",
+    "    .LibrarianAdditionalInputs = { 'engraving_qml-objs' }",
+    "  }",
+    "  ObjectList( 'appshell_qml-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "appshell")) + "'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(usedTypeReg) + "' }",
+    "  }",
+    "  Library( 'appshell_qml' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "appshell", "appshell_qml.lib")) + "'",
+    "    .LibrarianAdditionalInputs = { 'appshell_qml-objs' }",
+    "  }",
+    "  ObjectList( 'custom_qml-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = '" + filepath.ToSlash(filepath.Join(curDir, "src", "custom")) + "'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(flagTypeReg) + "' }",
+    "  }",
+    "  Library( 'custom_qml' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = '" + filepath.ToSlash(filepath.Join(curDir, "src", "custom", "custom_qml.lib")) + "'",
+    "    .LibrarianAdditionalInputs = { 'custom_qml-objs' }",
+    "  }",
+  }, "\n")
+
+  writeTestFile(t, filepath.Join(prevDir, "fbuild.raw.bff"), bff)
+
+  res, err := rewriteBFFWithOptions(bff, curDir, rewriteOptions{
+    reuseLibsFrom: prevDir,
+    reuseRepoRoot: root,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  if res.reusedLibs != 1 {
+    t.Fatalf("expected 1 reused lib (engraving_qml), got %d (rejects=%s)\nBFF:\n%s", res.reusedLibs, res.reuseRejects, res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Alias( 'engraving_qml' )") {
+    t.Fatalf("expected engraving_qml to be reused:\n%s", res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Library( 'appshell_qml' )") {
+    t.Fatalf("expected appshell_qml to stay un-reused because it references removed foreign module:\n%s", res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Library( 'custom_qml' )") {
+    t.Fatalf("expected custom_qml to stay un-reused because --major-version changed:\n%s", res.bffContent)
+  }
+}
+
 func TestReuseRejectsTaintedAutogenGeneratedCppAndChangedOptions(t *testing.T) {
   root := t.TempDir()
   curDir := filepath.Join(root, "build.release")
