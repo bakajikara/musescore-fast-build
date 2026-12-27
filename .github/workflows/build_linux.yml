@@ -1008,7 +1008,7 @@ jobs:
             echo "fastbuild=${FASTBUILD_VERSION}"
           ) | sha256sum | cut -c1-16)
 
-          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 51200 --max-time 180)
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 10 --speed-limit 524288 --max-time 60)
           download_tarball() {
             local repo="$1"
             local sha="$2"
