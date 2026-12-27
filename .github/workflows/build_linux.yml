@@ -1062,6 +1062,7 @@ jobs:
           path-exclude=/usr/share/info/*
           EOF
           sudo rm -f /etc/apt/apt.conf.d/99needrestart || true
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete || true
           export DEBIAN_FRONTEND=noninteractive
           export NEEDRESTART_SUSPEND=1
           APT_DEBS_BEFORE=$(find "$APT_CACHE_DIR" -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l | tr -d ' ')
@@ -1429,7 +1430,7 @@ jobs:
                 ;;
             esac
           done
-          EXTRA_ARGS=(--comp zstd)
+          EXTRA_ARGS=(--comp zstd --mksquashfs-opt -Xcompression-level --mksquashfs-opt 3)
           if [ -f "${RUNTIME_FILE}" ]; then
             EXTRA_ARGS+=(--runtime-file "${RUNTIME_FILE}")
           fi
