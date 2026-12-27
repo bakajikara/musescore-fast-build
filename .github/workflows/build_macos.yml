@@ -124,7 +124,7 @@ env:
   SOURCE_DATE_EPOCH: "1700000000"
   FASTBUILD_PORT: "31264"
   CONTROL_PORT: "31265"
-  ELECTION_PORT: "31266"
+  ELECTION_PORT: "31267"
 
 jobs:
   prepare:
@@ -505,7 +505,7 @@ jobs:
 
           NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
           echo "Starting macOS fbuildworker (${NCPU} cores) on port ${FASTBUILD_PORT}..."
-          "$FBUILD_WORKER_EXE" -console -mode=dedicated -cpus=100% -minfreememory 128 >"$LOG_FILE" 2>&1 &
+          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated >"$LOG_FILE" 2>&1 &
           WORKER_PID=$!
 
           python3 "${RUNNER_TEMP}/shard_sync.py" \
@@ -1237,6 +1237,7 @@ jobs:
           PRIMARY_FB_CACHE=$(target_fbuild_cache "$PRIMARY_TARGET")
           EXPECTED_SECONDARIES=$((SHARD_COUNT - 1))
           SYNC_STARTED="false"
+          PRIMARY_WORKER_PID=""
           SYNC_SERVER_LOG="${RUNNER_TEMP}/shard-sync-server.log"
           LIBS_DONE="${RUNNER_TEMP}/shard-libs.done"
           CACHE_DONE="${RUNNER_TEMP}/shard-cache.done"
@@ -1244,6 +1245,9 @@ jobs:
 
           cleanup_sync_server() {
             local rc=$?
+            if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
+              kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
+            fi
             if [ "$SYNC_STARTED" = "true" ]; then
               if [ "$rc" -ne 0 ]; then
                 python3 "${RUNNER_TEMP}/shard_sync.py" --mode mark-done --port "$CONTROL_PORT" || true
@@ -1352,11 +1356,30 @@ jobs:
             run_fbuild build.release fbuild.bff shard_1 "$STATS_JSON"
 
             echo "=== Primary Phase 2 (${PRIMARY_TARGET}): Waiting for ${EXPECTED_SECONDARIES} secondary shard .a uploads ==="
+            if [ ! -f "$LIBS_DONE" ]; then
+              PRIMARY_WORKER_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuildworker" -type f | head -n 1 || true)
+              if [ -n "$PRIMARY_WORKER_EXE" ]; then
+                chmod +x "$PRIMARY_WORKER_EXE"
+                PRIMARY_NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 3)
+                echo "Primary Phase 1 finished early; morphing into fbuildworker (${PRIMARY_NCPU} cores) during Phase 2 wait to help remaining coordinators..."
+                "$PRIMARY_WORKER_EXE" -console -cpus=100% -mode=dedicated > "${RUNNER_TEMP}/primary-fbuildworker.log" 2>&1 &
+                PRIMARY_WORKER_PID=$!
+              fi
+            fi
+            PHASE2_RC=0
             python3 "${RUNNER_TEMP}/shard_sync.py" \
               --mode wait \
               --done-file "$LIBS_DONE" \
               --secondary-jobs "$SECONDARY_JOB_NAMES" \
-              --timeout 1800
+              --timeout 1800 || PHASE2_RC=$?
+            if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
+              kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
+              wait "$PRIMARY_WORKER_PID" 2>/dev/null || true
+              PRIMARY_WORKER_PID=""
+            fi
+            if [ "$PHASE2_RC" -ne 0 ]; then
+              exit "$PHASE2_RC"
+            fi
 
             echo "=== Primary Phase 3 (${PRIMARY_TARGET}): Final link ==="
             (

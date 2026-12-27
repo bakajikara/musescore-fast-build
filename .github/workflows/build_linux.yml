@@ -218,6 +218,7 @@ env:
   FASTBUILD_PORT: "31264"
   CONTROL_PORT: "31265"
   TEST_PORT: "31266"
+  ELECTION_PORT: "31267"
   SOURCE_DATE_EPOCH: "1700000000"
 
 jobs:
@@ -673,6 +674,7 @@ jobs:
           TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
           COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
           NODE_PREFIX: fbn-lin-${{ github.run_id }}-${{ github.run_attempt }}-
+          ELECTION_PORT: ${{ env.ELECTION_PORT }}
           ELECTION_BENCH_SECONDS: "0.25"
         run: |
           set -euo pipefail
@@ -1751,9 +1753,13 @@ jobs:
           }
 
           SYNC_STARTED="false"
+          PRIMARY_WORKER_PID=""
           SYNC_LOG="${RUNNER_TEMP}/shard-sync.log"
           cleanup_primary_sync() {
             local rc=$?
+            if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
+              kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
+            fi
             rm -rf "${REPO_ROOT}/build.debug.prev"
             if [ "$SYNC_STARTED" = "true" ]; then
               if [ "$rc" -eq 0 ]; then
@@ -1862,11 +1868,29 @@ jobs:
             run_fbuild "${RUNNER_TEMP}/fbuild-stats.json" fbuild.bff shard_1
 
             echo "=== Primary Phase 2 (${PRIMARY_TARGET}): Waiting for ${EXPECTED_SECONDARIES} secondary shard .a uploads ==="
+            if [ ! -f "$LIBS_DONE" ]; then
+              PRIMARY_WORKER_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuildworker" -type f -print -quit 2>/dev/null || true)
+              if [ -n "$PRIMARY_WORKER_EXE" ]; then
+                chmod +x "$PRIMARY_WORKER_EXE"
+                echo "Primary Phase 1 finished early; morphing into fbuildworker during Phase 2 wait to help remaining coordinators..."
+                "$PRIMARY_WORKER_EXE" -cpus=100% -mode=dedicated > "${RUNNER_TEMP}/primary-fbuildworker.log" 2>&1 &
+                PRIMARY_WORKER_PID=$!
+              fi
+            fi
+            PHASE2_RC=0
             python3 "${RUNNER_TEMP}/shard_sync.py" \
               --mode wait \
               --done-file "$LIBS_DONE" \
               --secondary-jobs "$SECONDARY_JOB_NAMES" \
-              --timeout 900
+              --timeout 900 || PHASE2_RC=$?
+            if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
+              kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
+              wait "$PRIMARY_WORKER_PID" 2>/dev/null || true
+              PRIMARY_WORKER_PID=""
+            fi
+            if [ "$PHASE2_RC" -ne 0 ]; then
+              exit "$PHASE2_RC"
+            fi
 
             echo "=== Primary Phase 3 (${PRIMARY_TARGET}): Final link with mold ==="
             if [ -f fbuild-link.bff ]; then

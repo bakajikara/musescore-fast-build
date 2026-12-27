@@ -162,6 +162,7 @@ env:
   FASTBUILD_VERSION: "1.21"
   FASTBUILD_PORT: "31264"
   CONTROL_PORT: "31265"
+  ELECTION_PORT: "31267"
   SOURCE_DATE_EPOCH: "1700000000"
 
 jobs:
@@ -615,6 +616,7 @@ jobs:
           TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
           COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
           NODE_PREFIX: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-
+          ELECTION_PORT: ${{ env.ELECTION_PORT }}
           ELECTION_BENCH_SECONDS: "0.25"
         run: |
           set -euo pipefail
@@ -1445,7 +1447,16 @@ jobs:
           )
 
           ECHO === Primary Phase 2 (%PRIMARY_TARGET%): Waiting for %EXPECTED_SECONDARIES% secondary shard .lib uploads ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%LIBS_DONE%" --secondary-jobs "%SECONDARY_JOB_NAMES%" --timeout 900 || GOTO PRIMARY_FAIL
+          IF NOT EXIST "%LIBS_DONE%" (
+            WHERE FBuildWorker.exe >nul 2>&1 && (
+              ECHO Primary Phase 1 finished early; morphing into FBuildWorker during Phase 2 wait to help remaining coordinators...
+              start /b "" FBuildWorker.exe -console -cpus=100% -mode=dedicated -nosubprocess > "%RUNNER_TEMP%\primary-fbuildworker.log" 2>&1
+            )
+          )
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%LIBS_DONE%" --secondary-jobs "%SECONDARY_JOB_NAMES%" --timeout 900
+          SET PHASE2_RC=%ERRORLEVEL%
+          taskkill /F /IM FBuildWorker.exe >nul 2>&1
+          IF NOT "%PHASE2_RC%"=="0" GOTO PRIMARY_FAIL
 
           ECHO === Primary Phase 3 (%PRIMARY_TARGET%): Final link ===
           IF EXIST fbuild-link.bff (
@@ -1555,6 +1566,7 @@ jobs:
           GOTO BUILD_DONE
 
           :PRIMARY_FAIL
+          taskkill /F /IM FBuildWorker.exe >nul 2>&1
           IF EXIST "%REPO_ROOT%\build.release.prev" RMDIR /S /Q "%REPO_ROOT%\build.release.prev"
           IF "%SYNC_STARTED%"=="true" (
             python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %CONTROL_PORT%

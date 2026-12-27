@@ -725,7 +725,7 @@ def run_referee_election(
 
 
 def detect_leader_via_github_api(total_nodes: int) -> dict[str, Any] | None:
-    """Fallback for late-joining runners if referee already handed TCP port to FBuildWorker."""
+    """Fallback for late-joining runners if referee already exited the election step."""
     repo = os.environ.get("GITHUB_REPOSITORY")
     run_id = os.environ.get("GITHUB_RUN_ID")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
@@ -1001,12 +1001,12 @@ def resolve_node_outputs(
             format_node_hostname(prefix, w_node, total_nodes)
             for w_node in ordered_workers
         )
-        # List other Secondary coordinator IPs (never Primary, whose TCP 31264 runs shard_sync)
-        # so active coordinators automatically use finished Secondaries once they start FBuildWorker.
+        # List all other coordinator IPs (including Primary, which morphs into FBuildWorker during Phase 2 wait
+        # now that shard_sync runs on CONTROL_PORT=31265 instead of colliding with FASTBuild's TCP 31264).
         other_secondary_ips = ",".join(
             str(other["ip"])
             for other in coordinators
-            if int(other["shard_index"]) > 1 and int(other["node"]) != node_idx and other.get("ip")
+            if int(other["node"]) != node_idx and other.get("ip")
         )
     else:
         role = "worker"
@@ -1044,7 +1044,7 @@ def main() -> int:
     node_idx = int(os.environ["NODE_INDEX"])
     total_nodes = int(os.environ["TOTAL_NODES"])
     prefix = os.environ["NODE_PREFIX"]
-    port = int(os.environ.get("ELECTION_PORT", os.environ.get("FASTBUILD_PORT", "31264")))
+    port = int(os.environ.get("ELECTION_PORT", "31267"))
     bench_sec = float(os.environ.get("ELECTION_BENCH_SECONDS", "0.5"))
     coordinator_count = int(os.environ.get("COORDINATOR_COUNT", "1"))
     strategy = os.environ.get("COORDINATOR_STRATEGY", "fastest")

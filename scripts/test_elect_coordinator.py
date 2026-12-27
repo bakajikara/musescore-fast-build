@@ -256,6 +256,22 @@ class TestElectCoordinator(unittest.TestCase):
         self.assertEqual(res_fast_zone["coordinator_zone"], "aws:us-east-1")
         self.assertEqual([c["node"] for c in res_fast_zone["coordinators"]], [1, 2, 3])
 
+    def test_secondary_overflow_includes_primary_ip(self) -> None:
+        entries = [
+            {"node": 1, "ip": "100.0.0.1", "score": 300.0, "cpu": "M", "zone": "macos"},
+            {"node": 2, "ip": "100.0.0.2", "score": 290.0, "cpu": "M", "zone": "macos"},
+            {"node": 3, "ip": "100.0.0.3", "score": 280.0, "cpu": "M", "zone": "macos"},
+        ]
+        decision = elect_coordinator.assign_cluster_roles(entries, coordinator_count=3)
+        primary_out = elect_coordinator.resolve_node_outputs(
+            decision, node_idx=1, total_nodes=3, prefix="fbn-", self_score=300.0
+        )
+        sec2_out = elect_coordinator.resolve_node_outputs(
+            decision, node_idx=2, total_nodes=3, prefix="fbn-", self_score=290.0
+        )
+        self.assertEqual(primary_out["other_secondary_ips"], "100.0.0.2,100.0.0.3")
+        self.assertEqual(sec2_out["other_secondary_ips"], "100.0.0.1,100.0.0.3")
+
 
 if __name__ == "__main__":
     unittest.main()

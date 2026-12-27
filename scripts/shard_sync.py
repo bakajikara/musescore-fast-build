@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transfer sharded .lib outputs and cache deltas between FASTBuild coordinators over TCP 31264."""
+"""Transfer sharded .lib/.a outputs and cache deltas between FASTBuild coordinators over TCP 31265."""
 
 from __future__ import annotations
 
