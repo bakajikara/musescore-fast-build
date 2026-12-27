@@ -76,6 +76,7 @@ type rewriteResult struct {
   reusedHardlinks      int
   reuseMacros          []string
   reuseWholeHdrs       []string
+  reuseRejects         string
 }
 
 type buildStats struct {
@@ -228,13 +229,16 @@ func main() {
   }
 
   reuseDetail := ""
-  if len(res.reuseMacros) > 0 || len(res.reuseWholeHdrs) > 0 {
+  if len(res.reuseMacros) > 0 || len(res.reuseWholeHdrs) > 0 || res.reuseRejects != "" {
     var parts []string
     if len(res.reuseMacros) > 0 {
       parts = append(parts, "macros="+strings.Join(res.reuseMacros, ","))
     }
     if len(res.reuseWholeHdrs) > 0 {
       parts = append(parts, "hdrs="+strings.Join(res.reuseWholeHdrs, ","))
+    }
+    if res.reuseRejects != "" {
+      parts = append(parts, res.reuseRejects)
     }
     reuseDetail = "; " + strings.Join(parts, "; ")
   }
@@ -742,6 +746,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     reusedHardlinks:      reuse.hardlinkedFiles,
     reuseMacros:          reuse.changedMacros,
     reuseWholeHdrs:       reuse.changedWholeHdrs,
+    reuseRejects:         reuse.rejectSummary,
   }, nil
 }
 

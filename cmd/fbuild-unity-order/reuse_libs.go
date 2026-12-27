@@ -20,6 +20,7 @@ type reusePlan struct {
   reusedExecs        map[string]string
   changedMacros      []string
   changedWholeHdrs   []string
+  rejectSummary      string
   changedGenFiles    int
   taintedHeaderCount int
   hardlinkedFiles    int
@@ -140,17 +141,27 @@ func buildReusePlan(
 
   markTaintedAutogenTargets(curBuildDir, taintedHeaders, changedMacroRe, diffRes.taintedAutogenDirs)
 
-  includeScanCache := make(map[string]bool)
-  objCleanCache := make(map[string]bool)
+  includeScanCache := make(map[string]string)
+  fileContentCache := make(map[string]bool)
+  objRejectCache := make(map[string]string)
 
   isFileContentTainted := func(filePath string) bool {
     if len(taintedHeaders) == 0 && changedMacroRe == nil {
       return false
     }
-    return fileIncludesHeaderOrMentionsMacro(filePath, taintedHeaders, changedMacroRe)
+    if !isScannableCodeExt(strings.ToLower(filepath.Ext(filePath))) {
+      return false
+    }
+    key := normObjKey(filePath)
+    if cached, ok := fileContentCache[key]; ok {
+      return cached
+    }
+    tainted := fileIncludesHeaderOrMentionsMacro(filePath, taintedHeaders, changedMacroRe)
+    fileContentCache[key] = tainted
+    return tainted
   }
 
-  isSourceTainted := func(srcPath string) bool {
+  sourceTaintReason := func(srcPath string) string {
     diskPath := resolveBuildOrRepoPath(srcPath, curBuildDir)
     normKey := normObjKey(diskPath)
     if cached, ok := includeScanCache[normKey]; ok {
@@ -161,8 +172,9 @@ func buildReusePlan(
     if rel, ok := relUnderDir(diskPath, curBuildDir); ok {
       relLow := strings.ToLower(rel)
       if diffRes.changedRel[relLow] {
-        includeScanCache[normKey] = true
-        return true
+        reason := "changedGen:" + pathBase(rel)
+        includeScanCache[normKey] = reason
+        return reason
       }
       inAutogenDir := false
       for _, seg := range strings.Split(relLow, "/") {
@@ -173,8 +185,9 @@ func buildReusePlan(
       }
       for dirPrefix := range diffRes.taintedAutogenDirs {
         if strings.Contains(relLow, dirPrefix) {
-          includeScanCache[normKey] = true
-          return true
+          reason := "autogen:" + strings.TrimSuffix(dirPrefix, "/")
+          includeScanCache[normKey] = reason
+          return reason
         }
       }
 
@@ -183,18 +196,21 @@ func buildReusePlan(
       if hasCurExec {
         prevExec, hasPrevExec := prevIdx.execByOutput[normKey]
         if !hasPrevExec || curExec.block != prevExec.block {
-          includeScanCache[normKey] = true
-          return true
+          reason := "execDiff:" + pathBase(rel)
+          includeScanCache[normKey] = reason
+          return reason
         }
         if execArgsReferenceChangedFile(curExec.arguments, curBuildDir, diffRes.changedRel) {
-          includeScanCache[normKey] = true
-          return true
+          reason := "execArg:" + pathBase(rel)
+          includeScanCache[normKey] = reason
+          return reason
         }
         for _, execInp := range curExec.inputs {
           inpDisk := resolveBuildOrRepoPath(execInp, curBuildDir)
           if inpRel, inBuild := relUnderDir(inpDisk, curBuildDir); inBuild && diffRes.changedRel[strings.ToLower(inpRel)] {
-            includeScanCache[normKey] = true
-            return true
+            reason := "execInpGen:" + pathBase(inpRel)
+            includeScanCache[normKey] = reason
+            return reason
           }
           scanPath := inpDisk
           if !isRegularFile(scanPath) {
@@ -203,8 +219,9 @@ func buildReusePlan(
             }
           }
           if isFileContentTainted(scanPath) {
-            includeScanCache[normKey] = true
-            return true
+            reason := "execInpCode:" + pathBase(scanPath)
+            includeScanCache[normKey] = reason
+            return reason
           }
         }
       }
@@ -214,29 +231,35 @@ func buildReusePlan(
         prevDisk := filepath.Join(prevBuildDir, filepath.FromSlash(rel))
         if !inAutogenDir && !hasCurExec {
           if !isRegularFile(prevDisk) {
-            includeScanCache[normKey] = true
-            return true
+            reason := "noExecNoPrev:" + pathBase(rel)
+            includeScanCache[normKey] = reason
+            return reason
           }
           baseLow := strings.ToLower(pathBase(rel))
           for _, batText := range changedBatContents {
             if strings.Contains(batText, baseLow) {
-              includeScanCache[normKey] = true
-              return true
+              reason := "changedBat:" + pathBase(rel)
+              includeScanCache[normKey] = reason
+              return reason
             }
           }
         }
         if isRegularFile(prevDisk) && isFileContentTainted(prevDisk) {
-          includeScanCache[normKey] = true
-          return true
+          reason := "prevGenCode:" + pathBase(rel)
+          includeScanCache[normKey] = reason
+          return reason
         }
-        includeScanCache[normKey] = false
-        return false
+        includeScanCache[normKey] = ""
+        return ""
       }
     }
 
-    tainted := isFileContentTainted(diskPath)
-    includeScanCache[normKey] = tainted
-    return tainted
+    reason := ""
+    if isFileContentTainted(diskPath) {
+      reason = "srcCode:" + pathBase(diskPath)
+    }
+    includeScanCache[normKey] = reason
+    return reason
   }
 
   collectObjListSources := func(objName string) []string {
@@ -257,35 +280,35 @@ func buildReusePlan(
     return allSources
   }
 
-  isObjListInputsClean := func(objName string) bool {
-    if cached, ok := objCleanCache[objName]; ok {
+  objListRejectReason := func(objName string) string {
+    if cached, ok := objRejectCache[objName]; ok {
       return cached
     }
     curBlock, okCur := curIdx.objLists[objName]
     prevBlock, okPrev := prevIdx.objLists[objName]
     if !okCur || !okPrev || curBlock != prevBlock {
-      objCleanCache[objName] = false
-      return false
+      objRejectCache[objName] = "objBlockDiff"
+      return "objBlockDiff"
     }
 
     for _, uName := range curIdx.objUnities[objName] {
       curU, okCU := curIdx.unities[uName]
       prevU, okPU := prevIdx.unities[uName]
       if !okCU || !okPU || curU != prevU {
-        objCleanCache[objName] = false
-        return false
+        objRejectCache[objName] = "unityDiff"
+        return "unityDiff"
       }
     }
 
     for _, src := range collectObjListSources(objName) {
-      if isSourceTainted(src) {
-        objCleanCache[objName] = false
-        return false
+      if reason := sourceTaintReason(src); reason != "" {
+        objRejectCache[objName] = reason
+        return reason
       }
     }
 
-    objCleanCache[objName] = true
-    return true
+    objRejectCache[objName] = ""
+    return ""
   }
 
   ownedByLib := make(map[string]string)
@@ -300,36 +323,53 @@ func buildReusePlan(
   }
   sort.Strings(libNames)
 
+  rejectCounts := make(map[string]int)
+  var rejectSamples []string
+  recordLibReject := func(libName string, reason string) {
+    kind := reason
+    if idx := strings.IndexByte(reason, ':'); idx > 0 {
+      kind = reason[:idx]
+    }
+    rejectCounts[kind]++
+    if len(rejectSamples) < 4 {
+      rejectSamples = append(rejectSamples, libName+"="+reason)
+    }
+  }
+
   // Identify and hardlink unchanged static Libraries.
   for _, libName := range libNames {
     curBlock := curIdx.libraries[libName]
     prevBlock, okPrev := prevIdx.libraries[libName]
     if !okPrev || curBlock != prevBlock {
+      recordLibReject(libName, "libBlockDiff")
       continue
     }
     libOut := curIdx.libOutputs[libName]
     if libOut == "" {
+      recordLibReject(libName, "noLibOut")
       continue
     }
     prevLibDisk, curLibDisk, okPaths := mapBuildOutputPath(libOut, curBuildDir, prevBuildDir)
     if !okPaths || !isRegularFile(prevLibDisk) {
+      recordLibReject(libName, "missingPrevLib")
       continue
     }
 
-    allClean := true
+    rejectReason := ""
     for _, inp := range curIdx.libInputs[libName] {
       if _, isObj := curIdx.objLists[inp]; isObj {
-        if !isObjListInputsClean(inp) {
-          allClean = false
+        if r := objListRejectReason(inp); r != "" {
+          rejectReason = r
           break
         }
       } else if strings.HasSuffix(strings.ToLower(inp), ".obj") {
         // Direct .obj input not tied to a known ObjectList stays un-reused for safety.
-        allClean = false
+        rejectReason = "directObjInput"
         break
       }
     }
-    if !allClean {
+    if rejectReason != "" {
+      recordLibReject(libName, rejectReason)
       continue
     }
 
@@ -350,7 +390,7 @@ func buildReusePlan(
   sort.Strings(objNames)
 
   for _, objName := range objNames {
-    if !isObjListInputsClean(objName) {
+    if objListRejectReason(objName) != "" {
       continue
     }
     outs := objFilesByList[objName]
@@ -413,6 +453,7 @@ func buildReusePlan(
   }
   sort.Strings(execNames)
 
+  execRejectCounts := make(map[string]int)
   for _, execName := range execNames {
     curExec := curIdx.execByName[execName]
     if !isReusablePrivateExecOutput(curExec.output) {
@@ -420,14 +461,21 @@ func buildReusePlan(
     }
     outKey := normObjKey(resolveBuildOrRepoPath(curExec.output, curBuildDir))
     artifactPath, consumedByReused := reusedSourceArtifact[outKey]
-    if !consumedByReused || activeSources[outKey] {
+    if !consumedByReused {
+      execRejectCounts["notConsumed"]++
+      continue
+    }
+    if activeSources[outKey] {
+      execRejectCounts["stillActive"]++
       continue
     }
     prevExec, hasPrev := prevIdx.execByOutput[outKey]
     if !hasPrev || curExec.block != prevExec.block {
+      execRejectCounts["execDiff"]++
       continue
     }
     if execArgsReferenceChangedFile(curExec.arguments, curBuildDir, diffRes.changedRel) {
+      execRejectCounts["changedArg"]++
       continue
     }
     // Hardlink the generated .cpp when present locally; otherwise alias the reused .lib.
@@ -443,7 +491,54 @@ func buildReusePlan(
     }
   }
 
+  plan.rejectSummary = formatRejectSummary(rejectCounts, rejectSamples, execRejectCounts)
   return plan, nil
+}
+
+func formatRejectSummary(
+  libCounts map[string]int,
+  libSamples []string,
+  execCounts map[string]int,
+) string {
+  var parts []string
+  if len(libCounts) > 0 {
+    keys := make([]string, 0, len(libCounts))
+    for k := range libCounts {
+      keys = append(keys, k)
+    }
+    sort.Strings(keys)
+    var items []string
+    for _, k := range keys {
+      items = append(items, fmt.Sprintf("%s=%d", k, libCounts[k]))
+    }
+    libPart := "libReject[" + strings.Join(items, ",") + "]"
+    if len(libSamples) > 0 {
+      libPart += "(" + strings.Join(libSamples, ",") + ")"
+    }
+    parts = append(parts, libPart)
+  }
+  if len(execCounts) > 0 {
+    keys := make([]string, 0, len(execCounts))
+    for k := range execCounts {
+      keys = append(keys, k)
+    }
+    sort.Strings(keys)
+    var items []string
+    for _, k := range keys {
+      items = append(items, fmt.Sprintf("%s=%d", k, execCounts[k]))
+    }
+    parts = append(parts, "execSkip["+strings.Join(items, ",")+"]")
+  }
+  return strings.Join(parts, "; ")
+}
+
+func isScannableCodeExt(ext string) bool {
+  switch ext {
+  case ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".inc", ".rc", ".mm", ".m":
+    return true
+  default:
+    return false
+  }
 }
 
 func isReusablePrivateExecOutput(out string) bool {
