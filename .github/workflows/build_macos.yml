@@ -1,5 +1,5 @@
 name: "Build: macOS"
-run-name: "${{ format('macOS: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.macos_arm64 && inputs.macos_x86_64 && 'arm64+x86_64') || (inputs.macos_x86_64 && 'x86_64') || 'arm64', inputs.nodes || '5', inputs.coordinators || '3', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+run-name: "${{ format('macOS: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.macos_arm64 && inputs.macos_x86_64 && 'arm64+x86_64') || (inputs.macos_x86_64 && 'x86_64') || 'arm64', inputs.nodes || '5', inputs.coordinators || '5', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ on:
       coordinators:
         description: "Parallel FASTBuild coordinator shards (K)"
         type: choice
-        default: "3"
+        default: "5"
         options:
           - "5"
           - "4"
@@ -79,7 +79,7 @@ on:
         required: false
       coordinators:
         type: string
-        default: "3"
+        default: "5"
         required: false
       clean_cache:
         type: boolean
@@ -198,7 +198,7 @@ jobs:
           IS_WARMUP="${INPUT_SKIP_IF_UNCHANGED:-false}"
 
           REQUESTED_NODES="${INPUT_NODES:-5}"
-          REQUESTED_COORDS="${INPUT_COORDS:-3}"
+          REQUESTED_COORDS="${INPUT_COORDS:-5}"
 
           TARGETS=()
           if [ "$BUILD_ARM64" = "true" ]; then TARGETS+=(macos_arm64); fi
@@ -1059,6 +1059,7 @@ jobs:
         if: steps.elect.outputs.role == 'coordinator'
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET_REF: ${{ needs.prepare.outputs.ref }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
@@ -1447,7 +1448,7 @@ jobs:
           NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
           LOG_FILE="${RUNNER_TEMP}/fbuildworker-overflow.log"
           echo "Secondary shard finished early; morphing into fbuildworker (${NCPU} cores) to help Primary (job '${BUILD_JOB_NAME}') and remaining coordinators..."
-          "$FBUILD_WORKER_EXE" -console -mode=dedicated -cpus=100% -minfreememory 128 >"$LOG_FILE" 2>&1 &
+          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated >"$LOG_FILE" 2>&1 &
           WORKER_PID=$!
 
           python3 "${RUNNER_TEMP}/shard_sync.py" \
@@ -1460,6 +1461,10 @@ jobs:
 
           kill "$WORKER_PID" 2>/dev/null || true
           wait "$WORKER_PID" 2>/dev/null || true
+          if [ -s "$LOG_FILE" ]; then
+            echo "=== fbuildworker-overflow log (last 20 lines) ==="
+            tail -n 20 "$LOG_FILE" || true
+          fi
 
       - name: Publish to rolling pre-release
         if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release == 'true'

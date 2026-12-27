@@ -107,7 +107,7 @@ jobs:
       macos_arm64: true
       macos_x86_64: false
       nodes: "5"
-      coordinators: "3"
+      coordinators: "5"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
       release_tag: nightly
@@ -125,7 +125,7 @@ jobs:
       macos_arm64: false
       macos_x86_64: true
       nodes: "5"
-      coordinators: "3"
+      coordinators: "5"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
       release_tag: nightly

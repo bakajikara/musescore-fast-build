@@ -102,7 +102,7 @@ jobs:
       macos_arm64: ${{ inputs.macos_arm64 }}
       macos_x86_64: ${{ inputs.macos_x86_64 }}
       nodes: "5"
-      coordinators: "3"
+      coordinators: "5"
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
 

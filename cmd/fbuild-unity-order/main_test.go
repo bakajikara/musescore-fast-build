@@ -1577,9 +1577,9 @@ func TestRewriteBFFShardingWeightsUnityByOriginalSourceCount(t *testing.T) {
   }
 }
 
-func TestSanitizeMacOSSDKUsrInclude(t *testing.T) {
-  line := `  .CompilerOptions = '-I/src -isystem /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include -isystem "/Applications/Xcode.app/MacOSX.sdk/usr/include/" -I/Applications/Xcode.app/MacOSX.sdk/usr/include -isystem /Applications/Xcode.app/MacOSX.sdk/usr/include/c++/v1 -isystem /Applications/Xcode.app/MacOSX.sdk/usr/include/cups -c "%1" -o "%2"'`
-  got := sanitizeMacOSSDKUsrInclude(line)
+func TestSanitizeMacOSCompilerOptions(t *testing.T) {
+  line := `  .CompilerOptions = '-I/src -Wpedantic -Werror -isystem /Applications/Xcode_27.1.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include -isystem "/Applications/Xcode.app/MacOSX.sdk/usr/include/" -I/Applications/Xcode.app/MacOSX.sdk/usr/include -isystem /Applications/Xcode.app/MacOSX.sdk/usr/include/c++/v1 -isystem /Applications/Xcode.app/MacOSX.sdk/usr/include/cups -c "%1" -o "%2"'`
+  got := sanitizeMacOSCompilerOptions(line)
 
   if strings.Contains(got, "MacOSX.sdk/usr/include ") || strings.Contains(got, `MacOSX.sdk/usr/include/"`) {
     t.Fatalf("expected bare MacOSX.sdk/usr/include flags stripped, got: %s", got)
@@ -1590,7 +1590,10 @@ func TestSanitizeMacOSSDKUsrInclude(t *testing.T) {
   if !strings.Contains(got, "-isystem /Applications/Xcode.app/MacOSX.sdk/usr/include/cups") {
     t.Fatalf("expected cups subdirectory include preserved, got: %s", got)
   }
-  if !strings.Contains(got, "-I/src") || !strings.Contains(got, `-c "%1" -o "%2"`) {
+  if !strings.Contains(got, `-Wno-gnu-line-marker -c "%1" -o "%2"`) {
+    t.Fatalf("expected -Wno-gnu-line-marker injected before -c, got: %s", got)
+  }
+  if !strings.Contains(got, "-I/src") {
     t.Fatalf("expected unrelated compiler options preserved, got: %s", got)
   }
 }

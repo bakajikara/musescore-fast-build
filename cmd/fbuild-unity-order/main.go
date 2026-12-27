@@ -112,20 +112,28 @@ var (
   macOSSDKUsrIncludeRe  = regexp.MustCompile(`(^|\s)(?:-isystem\s+(?:"[^"]*\.sdk/usr/include/?"|\^'[^']*\.sdk/usr/include/?\^'|[^\s'"]+\.sdk/usr/include/?)|-I\s*(?:"[^"]*\.sdk/usr/include/?"|\^'[^']*\.sdk/usr/include/?\^'|[^\s'"]+\.sdk/usr/include/?))(\s|['"]|$)`)
 )
 
-// sanitizeMacOSSDKUsrInclude strips explicit -isystem/-I <MacOSX.sdk>/usr/include flags emitted by
-// CMake's FASTBuild generator (e.g. via Qt::PrintSupport -> Cups), which otherwise push C stdlib
-// headers ahead of libc++ <SDK>/usr/include/c++/v1 and break AppleClang <cstddef>/<cstdio>.
-func sanitizeMacOSSDKUsrInclude(line string) string {
-  if !strings.Contains(line, ".sdk/usr/include") {
-    return line
-  }
-  for {
-    next := macOSSDKUsrIncludeRe.ReplaceAllString(line, "$1$2")
-    if next == line {
-      return next
+// sanitizeMacOSCompilerOptions fixes two AppleClang + CMake FASTBuild generator issues:
+//  1. Strips explicit -isystem/-I <MacOSX.sdk>/usr/include flags (e.g. from Qt::PrintSupport -> Cups)
+//     that otherwise push C stdlib ahead of libc++ <SDK>/usr/include/c++/v1.
+//  2. Injects -Wno-gnu-line-marker before -c so targets with -Wpedantic -Werror (e.g. mnxdom)
+//     do not reject GNU line markers emitted by FASTBuild's separate preprocessing pass.
+func sanitizeMacOSCompilerOptions(line string) string {
+  if strings.Contains(line, ".sdk/usr/include") {
+    for {
+      next := macOSSDKUsrIncludeRe.ReplaceAllString(line, "$1$2")
+      if next == line {
+        break
+      }
+      line = next
     }
-    line = next
   }
+  if strings.Contains(line, ".CompilerOptions") &&
+    (strings.Contains(line, ".sdk/") || strings.Contains(line, " -arch ")) &&
+    strings.Contains(line, " -c ") &&
+    !strings.Contains(line, "-Wno-gnu-line-marker") {
+    line = strings.Replace(line, " -c ", " -Wno-gnu-line-marker -c ", 1)
+  }
+  return line
 }
 
 func main() {
@@ -772,8 +780,8 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   }
 
   for idx, line := range output {
-    if strings.Contains(line, ".sdk/usr/include") {
-      output[idx] = sanitizeMacOSSDKUsrInclude(line)
+    if strings.Contains(line, ".sdk/") || strings.Contains(line, " -arch ") {
+      output[idx] = sanitizeMacOSCompilerOptions(line)
     }
   }
 
