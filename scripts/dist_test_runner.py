@@ -503,9 +503,52 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
         conn.close()
 
 
-def _wait_for_server(host: str, port: int, timeout_sec: float = 120.0) -> bool:
-    """Wait until Primary's test server responds to /health."""
+def _is_primary_job_finished(job_name: str) -> bool:
+    """Return True if the Primary GitHub Actions job already completed."""
+    if not job_name:
+        return False
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    if not repo or not run_id or not attempt or not shutil.which("gh"):
+        return False
+    try:
+        out = subprocess.check_output(
+            [
+                "gh",
+                "api",
+                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        data = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+    for job in data.get("jobs") or []:
+        name = str(job.get("name") or "")
+        base_name = name.rsplit(" / ", 1)[-1]
+        if name != job_name and base_name != job_name:
+            continue
+        if job.get("status") == "completed":
+            return True
+        for step in job.get("steps") or []:
+            if step.get("name") == "Run distributed tests" and step.get("status") == "completed":
+                return True
+        return False
+    return False
+
+
+def _wait_for_server(
+    host: str,
+    port: int,
+    timeout_sec: float = 120.0,
+    primary_job_name: str = "",
+) -> bool:
+    """Wait until Primary's test server responds to /health, aborting if Primary already finished."""
     deadline = time.monotonic() + timeout_sec
+    last_api_check = 0.0
     while time.monotonic() < deadline:
         try:
             status, raw = _http_request(host, port, "GET", "/health", timeout=2.0)
@@ -516,6 +559,14 @@ def _wait_for_server(host: str, port: int, timeout_sec: float = 120.0) -> bool:
                 return True
         except (OSError, http.client.HTTPException, ValueError):
             pass
+
+        now = time.monotonic()
+        if primary_job_name and (now - last_api_check) >= 10.0:
+            last_api_check = now
+            if _is_primary_job_finished(primary_job_name):
+                print(f"Primary job '{primary_job_name}' already completed; stopping wait.", flush=True)
+                return False
+
         time.sleep(0.5)
     return False
 
@@ -1167,7 +1218,12 @@ def _run_worker(args: argparse.Namespace) -> int:
         print("::error::--primary-ip is required for worker role", file=sys.stderr)
         return 1
     print(f"Connecting to Primary test server at {args.primary_ip}:{args.port} ({args.suite})...", flush=True)
-    if not _wait_for_server(args.primary_ip, args.port, timeout_sec=args.wait_timeout):
+    if not _wait_for_server(
+        args.primary_ip,
+        args.port,
+        timeout_sec=args.wait_timeout,
+        primary_job_name=args.primary_job_name,
+    ):
         print("Primary test server did not accept tasks (already completed or unavailable); exiting.", flush=True)
         return 0
 
@@ -1207,6 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--role", required=True, choices=["coordinator", "worker"])
     parser.add_argument("--port", type=int, default=31266)
     parser.add_argument("--primary-ip", default="")
+    parser.add_argument("--primary-job-name", default="")
     parser.add_argument("--worker-id", default="node-1")
     parser.add_argument("--concurrency", type=int, default=max(1, os.cpu_count() or 4))
     parser.add_argument("--repo-dir", default=".")

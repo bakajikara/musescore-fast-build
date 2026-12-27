@@ -1445,6 +1445,9 @@ jobs:
             echo "QT_DIR=${QT_ROOT_DIR}"
             echo "QT_PLUGIN_PATH=${QT_ROOT_DIR}/plugins"
             echo "QML2_IMPORT_PATH=${QT_ROOT_DIR}/qml"
+            echo "QMAKE=${QT_ROOT_DIR}/bin/qmake"
+            echo "LD_LIBRARY_PATH=${QT_ROOT_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+            echo "PKG_CONFIG_PATH=${QT_ROOT_DIR}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
             echo "QMLCACHEGEN_REAL=${QMLCACHEGEN_REAL}"
             echo "QMLCACHEGEN_CACHE_DIR=${QMLCACHE_DIR}"
             echo "QMLCACHEGEN_STATS_FILE=${RUNNER_TEMP}/qmlcachegen-stats.log"
@@ -1892,6 +1895,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
+          PRIMARY_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
           NODE_IDX: ${{ matrix.node }}
           COORDINATOR_COUNT: ${{ steps.elect.outputs.shard_count }}
           RUN_UTEST: ${{ needs.prepare.outputs.run_utest }}
@@ -1922,6 +1926,7 @@ jobs:
                 --role worker \
                 --port "$TEST_PORT" \
                 --primary-ip "$PRIMARY_IP" \
+                --primary-job-name "$PRIMARY_JOB_NAME" \
                 --worker-id "$WORKER_LABEL" \
                 --build-dir build.debug \
                 --qt-dir "$QT_ROOT_DIR"
@@ -1975,6 +1980,7 @@ jobs:
                 --role worker \
                 --port "$TEST_PORT" \
                 --primary-ip "$PRIMARY_IP" \
+                --primary-job-name "$PRIMARY_JOB_NAME" \
                 --worker-id "$WORKER_LABEL" \
                 --repo-dir .
             fi
