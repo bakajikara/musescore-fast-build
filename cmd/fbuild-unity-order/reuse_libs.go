@@ -75,6 +75,13 @@ func buildReusePlan(
     return plan, nil
   }
 
+  if absCur, err := filepath.Abs(curBuildDir); err == nil {
+    curBuildDir = absCur
+  }
+  if absPrev, err := filepath.Abs(prevBuildDir); err == nil {
+    prevBuildDir = absPrev
+  }
+
   prevRawPath := filepath.Join(prevBuildDir, "fbuild.raw.bff")
   prevRawBytes, err := os.ReadFile(prevRawPath)
   if err != nil {
@@ -1081,10 +1088,15 @@ func fileIncludesHeaderOrMentionsMacro(
 }
 
 func resolveBuildOrRepoPath(p string, buildDir string) string {
+  pSlash := strings.ReplaceAll(p, "\\", "/")
   if filepath.IsAbs(p) || isWindowsAbs(p) {
-    return p
+    return filepath.FromSlash(path.Clean(pSlash))
   }
-  return filepath.Join(buildDir, filepath.FromSlash(strings.ReplaceAll(p, "\\", "/")))
+  bSlash := strings.TrimRight(strings.ReplaceAll(buildDir, "\\", "/"), "/")
+  if bSlash == "" {
+    return filepath.FromSlash(path.Clean(pSlash))
+  }
+  return filepath.FromSlash(path.Clean(bSlash + "/" + pSlash))
 }
 
 func relUnderDir(targetPath string, dir string) (string, bool) {

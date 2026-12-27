@@ -194,6 +194,76 @@ func TestReuseUnchangedLibsStandaloneObjectListsAndPrivateExecs(t *testing.T) {
   }
 }
 
+func TestReuseWithRelativeBffDirAndMixedPaths(t *testing.T) {
+  root := t.TempDir()
+  curDir := filepath.Join(root, "build.release")
+  prevDir := filepath.Join(root, "build.release.prev")
+
+  cleanCpp := filepath.Join(root, "src", "engraving", "score.cpp")
+  relQmlCpp := "src/engraving/.rcc/qmlcache/Score_qml.cpp"
+  absQmlCpp := filepath.Join(curDir, filepath.FromSlash(relQmlCpp))
+
+  writeTestFile(t, cleanCpp, "int score() { return 1; }\n")
+  // Simulate a Secondary-shard QML library: only the .lib was uploaded to prevDir, not the .cpp.
+  writeTestFile(t, filepath.Join(prevDir, "src", "engraving", "engraving_qml.lib"), "ENGRAVING_QML_LIB")
+  if err := os.MkdirAll(curDir, 0755); err != nil {
+    t.Fatalf("mkdir curDir: %v", err)
+  }
+
+  bff := strings.Join([]string{
+    "  Exec( 'cc_engraving_qml' )",
+    "  {",
+    "    .ExecExecutable = 'qmlcachegen.exe'",
+    "    .ExecOutput = '" + filepath.ToSlash(absQmlCpp) + "'",
+    "  }",
+    "  ObjectList( 'engraving_qml-objs' )",
+    "  {",
+    "    .Compiler = 'Compiler_CXX'",
+    "    .CompilerOptions = '/nologo /c \"%1\" /Fo\"%2\"'",
+    "    .CompilerOutputPath = 'src/engraving'",
+    "    .CompilerInputFiles = { '" + filepath.ToSlash(cleanCpp) + "', '" + relQmlCpp + "' }",
+    "  }",
+    "  Library( 'engraving_qml' )",
+    "  {",
+    "    .Librarian = 'lib.exe'",
+    "    .LibrarianOutput = 'src/engraving/engraving_qml.lib'",
+    "    .LibrarianAdditionalInputs = { 'engraving_qml-objs' }",
+    "  }",
+  }, "\n")
+
+  writeTestFile(t, filepath.Join(prevDir, "fbuild.raw.bff"), bff)
+
+  origWD, err := os.Getwd()
+  if err != nil {
+    t.Fatalf("getwd: %v", err)
+  }
+  defer func() {
+    _ = os.Chdir(origWD)
+  }()
+  if err := os.Chdir(curDir); err != nil {
+    t.Fatalf("chdir curDir: %v", err)
+  }
+
+  res, err := rewriteBFFWithOptions(bff, ".", rewriteOptions{
+    decoupleCompileLibs: true,
+    reuseLibsFrom:       prevDir,
+    reuseRepoRoot:       root,
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  if res.reusedLibs != 1 {
+    t.Fatalf("expected remote-shard QML lib to be reused with bffDir='.', got %d\nBFF:\n%s", res.reusedLibs, res.bffContent)
+  }
+  if res.reusedExecs != 1 {
+    t.Fatalf("expected qmlcachegen Exec to be reused with mixed relative/absolute paths, got %d\nBFF:\n%s", res.reusedExecs, res.bffContent)
+  }
+  if !strings.Contains(res.bffContent, "Alias( 'cc_engraving_qml' )") {
+    t.Fatalf("expected cc_engraving_qml Exec to be replaced by Alias:\n%s", res.bffContent)
+  }
+}
+
 func TestReuseRejectsTaintedAutogenGeneratedCppAndChangedOptions(t *testing.T) {
   root := t.TempDir()
   curDir := filepath.Join(root, "build.release")
