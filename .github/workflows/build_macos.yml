@@ -511,8 +511,6 @@ jobs:
             --mode wait-done \
             --primary-ip "$PRIMARY_IP" \
             --port "$CONTROL_PORT" \
-            --repo "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" \
             --build-job-name "$BUILD_JOB_NAME" \
             --build-step-name "$BUILD_STEP_NAME" \
             --timeout 4800
@@ -984,9 +982,13 @@ jobs:
             echo "$(dirname "$CACHED_CMAKE_BIN")" >> "$GITHUB_PATH"
           fi
 
-          # Locate Qt 6 root (Qt 6 macOS installs under <ver>/macos, fallback clang_64).
-          if [ -d "${QT_BASE_DIR}/${QT_VERSION}/macos" ]; then
+          # Locate Qt 6 root (install-qt-action puts Qt/<ver>/macos under dir).
+          if [ -d "${QT_BASE_DIR}/Qt/${QT_VERSION}/macos" ]; then
+            QT_ROOT_DIR="${QT_BASE_DIR}/Qt/${QT_VERSION}/macos"
+          elif [ -d "${QT_BASE_DIR}/${QT_VERSION}/macos" ]; then
             QT_ROOT_DIR="${QT_BASE_DIR}/${QT_VERSION}/macos"
+          elif [ -d "${QT_BASE_DIR}/Qt/${QT_VERSION}/clang_64" ]; then
+            QT_ROOT_DIR="${QT_BASE_DIR}/Qt/${QT_VERSION}/clang_64"
           else
             QT_ROOT_DIR="${QT_BASE_DIR}/${QT_VERSION}/clang_64"
           fi
@@ -994,6 +996,8 @@ jobs:
           echo "QT_ROOT_DIR=${QT_ROOT_DIR}" >> "$GITHUB_ENV"
           echo "Qt6_DIR=${QT_ROOT_DIR}/lib/cmake/Qt6" >> "$GITHUB_ENV"
           echo "CMAKE_PREFIX_PATH=${QT_ROOT_DIR}" >> "$GITHUB_ENV"
+          echo "QT_PLUGIN_PATH=${QT_ROOT_DIR}/plugins" >> "$GITHUB_ENV"
+          echo "QML2_IMPORT_PATH=${QT_ROOT_DIR}/qml" >> "$GITHUB_ENV"
 
           # Wrap qmlcachegen with qmlcachegen-cache.
           QMLCACHEGEN_PATH=$(find "${QT_ROOT_DIR}/libexec" "${QT_ROOT_DIR}/bin" -maxdepth 1 -name "qmlcachegen" 2>/dev/null | head -n 1 || true)
@@ -1396,8 +1400,6 @@ jobs:
             --mode wait-done \
             --primary-ip "$PRIMARY_IP" \
             --port "$CONTROL_PORT" \
-            --repo "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" \
             --build-job-name "$BUILD_JOB_NAME" \
             --build-step-name "$BUILD_STEP_NAME" \
             --timeout 3600
