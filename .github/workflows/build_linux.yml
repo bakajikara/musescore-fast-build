@@ -213,7 +213,7 @@ env:
   FBUILD_DELTA_DBG_DIR: /home/runner/work/_fbuild-delta-dbg
   FASTBUILD_TEMP_PATH: /home/runner/work/_fbtmp
   FASTBUILD_VERSION: "1.21"
-  CMAKE_FALLBACK_VERSION: "4.2.9"
+  CMAKE_FALLBACK_VERSION: "4.5.2"
   FASTBUILD_PORT: "31264"
   CONTROL_PORT: "31265"
   TEST_PORT: "31266"

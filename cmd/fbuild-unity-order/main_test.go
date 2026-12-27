@@ -1327,6 +1327,50 @@ Alias( 'all' )
   }
 }
 
+func TestRewriteBFFIsolatesQrcGeneratedFilesFromUnity(t *testing.T) {
+  tmpDir := t.TempDir()
+  outDir := filepath.Join(tmpDir, "unity")
+  input := `Unity( 'qml-unity' )
+{
+  .UnityOutputPath = '` + filepath.ToSlash(outDir) + `'
+  .UnityOutputPattern = 'qml_Unity_1.cpp'
+  .UnityInputFiles =
+  {
+    '/build/.qt/rcc/qrc_qmake_Foo.cpp',
+    '/build/.qt/rcc/qrc_foo_shaders.cpp',
+    '/src/normal.cpp'
+  }
+}
+ObjectList( 'qml-objs' )
+{
+  .Compiler = 'Compiler_CXX'
+  .CompilerOptions = '-c "%1" -o "%2"'
+  .CompilerOutputPath = '/build/qml'
+  .CompilerInputUnity = { 'qml-unity' }
+}
+`
+  res, err := rewriteBFF(input, tmpDir)
+  if err != nil {
+    t.Fatalf("rewrite failed: %v", err)
+  }
+  unityBytes, err := os.ReadFile(filepath.Join(outDir, "qml_Unity_1.cpp"))
+  if err != nil {
+    t.Fatalf("read unity file: %v", err)
+  }
+  unityText := string(unityBytes)
+  if strings.Contains(unityText, "qrc_") {
+    t.Fatalf("qrc_*.cpp must be isolated from unity TU:\n%s", unityText)
+  }
+  if !strings.Contains(unityText, "/src/normal.cpp") {
+    t.Fatalf("expected normal.cpp in unity TU:\n%s", unityText)
+  }
+  if !strings.Contains(res.bffContent, "'/build/.qt/rcc/qrc_qmake_Foo.cpp'") ||
+    !strings.Contains(res.bffContent, "'/build/.qt/rcc/qrc_foo_shaders.cpp'") {
+    t.Fatalf("expected isolated qrc_*.cpp entries in ObjectList:\n%s", res.bffContent)
+  }
+}
+
+
 
 
 

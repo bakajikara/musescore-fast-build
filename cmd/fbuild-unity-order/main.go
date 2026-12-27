@@ -1036,7 +1036,7 @@ func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, int, error
   var included []string
   var isolated []string
   for _, f := range activeInputs {
-    if len(activeInputs) > 1 && baseCounts[strings.ToLower(pathBase(f))] == 1 && sourceUsesVolatileMacro(f, bffDir) {
+    if len(activeInputs) > 1 && baseCounts[strings.ToLower(pathBase(f))] == 1 && (isQrcGeneratedSource(f) || sourceUsesVolatileMacro(f, bffDir)) {
       isolated = append(isolated, f)
       continue
     }
@@ -1088,6 +1088,11 @@ func materializeUnity(spec unitySpec, bffDir string) ([]string, bool, int, error
   }
 
   return expanded, wrote, len(isolated), nil
+}
+
+func isQrcGeneratedSource(srcPath string) bool {
+  base := strings.ToLower(pathBase(srcPath))
+  return strings.HasPrefix(base, "qrc_") && strings.HasSuffix(base, ".cpp")
 }
 
 func sourceUsesVolatileMacro(srcPath string, bffDir string) bool {
