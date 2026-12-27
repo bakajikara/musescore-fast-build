@@ -145,6 +145,7 @@ func buildReusePlan(
   includeScanCache := make(map[string]string)
   fileContentCache := make(map[string]bool)
   objRejectCache := make(map[string]string)
+  firstBatDiag := ""
 
   isFileContentTainted := func(filePath string) bool {
     if len(taintedHeaders) == 0 && changedMacroRe == nil {
@@ -241,8 +242,12 @@ func buildReusePlan(
             if !strings.Contains(bat.contentLow, baseLow) {
               continue
             }
-            if isEquivalentBatchInPrev(bat, baseLow, prevBuildDir, prevDisk, prevBatCache) {
+            eq, diag := isEquivalentBatchInPrev(bat, baseLow, prevBuildDir, prevDisk, prevBatCache)
+            if eq {
               continue
+            }
+            if firstBatDiag == "" && diag != "" {
+              firstBatDiag = baseLow + " (" + bat.relSlash + "): " + diag
             }
             reason := "changedBat:" + pathBase(rel)
             includeScanCache[normKey] = reason
@@ -336,7 +341,7 @@ func buildReusePlan(
       kind = reason[:idx]
     }
     rejectCounts[kind]++
-    if len(rejectSamples) < 4 {
+    if rejectCounts[kind] <= 2 {
       rejectSamples = append(rejectSamples, libName+"="+reason)
     }
   }
@@ -496,6 +501,9 @@ func buildReusePlan(
     }
   }
 
+  if firstBatDiag != "" {
+    fmt.Printf("fbuild-unity-order: reuse batch diff sample: %s\n", firstBatDiag)
+  }
   plan.rejectSummary = formatRejectSummary(rejectCounts, rejectSamples, execRejectCounts)
   return plan, nil
 }
@@ -1004,7 +1012,7 @@ func isEquivalentBatchInPrev(
   prevBuildDir string,
   prevGenFile string,
   prevBatCache map[string][]changedBatFile,
-) bool {
+) (bool, string) {
   dirKey := strings.ToLower(filepath.ToSlash(curBat.relDir))
   prevBats, loaded := prevBatCache[dirKey]
   if !loaded {
@@ -1035,20 +1043,23 @@ func isEquivalentBatchInPrev(
     prevBatCache[dirKey] = prevBats
   }
 
+  lastDiag := fmt.Sprintf("noPrevMatch(prevCount=%d,relDir=%s)", len(prevBats), curBat.relDir)
   for _, prevBat := range prevBats {
     if !strings.Contains(prevBat.contentLow, targetBaseLow) {
       continue
     }
-    if batchScriptsEquivalentIgnoringForeignTypes(curBat.content, prevBat.content, prevGenFile) {
-      return true
+    eq, diag := batchScriptsEquivalentIgnoringForeignTypes(curBat.content, prevBat.content, prevGenFile)
+    if eq {
+      return true, ""
     }
+    lastDiag = "vs " + prevBat.relSlash + ": " + diag
   }
-  return false
+  return false, lastDiag
 }
 
-func batchScriptsEquivalentIgnoringForeignTypes(curText string, prevText string, prevGenFile string) bool {
+func batchScriptsEquivalentIgnoringForeignTypes(curText string, prevText string, prevGenFile string) (bool, string) {
   if strings.TrimSpace(curText) == strings.TrimSpace(prevText) {
-    return true
+    return true, ""
   }
 
   normalizeBat := func(s string) string {
@@ -1056,8 +1067,10 @@ func batchScriptsEquivalentIgnoringForeignTypes(curText string, prevText string,
     s = fbuildDummyOutRe.ReplaceAllString(s, "cc-<HASH>.fbuild-cc-out")
     return strings.TrimSpace(s)
   }
-  if normalizeBat(curText) != normalizeBat(prevText) {
-    return false
+  curNorm := normalizeBat(curText)
+  prevNorm := normalizeBat(prevText)
+  if curNorm != prevNorm {
+    return false, firstDiffSnippet(curNorm, prevNorm)
   }
 
   // Extract foreign-type JSON lists and verify none of the differing modules are referenced
@@ -1076,23 +1089,52 @@ func batchScriptsEquivalentIgnoringForeignTypes(curText string, prevText string,
     }
   }
   if len(diffStems) == 0 {
-    return true
+    return true, ""
   }
 
   prevGenBytes, err := os.ReadFile(prevGenFile)
   if err != nil {
-    return false
+    return false, "readPrevGenErr"
   }
   prevGenLow := strings.ToLower(string(prevGenBytes))
   for _, stem := range diffStems {
     if stem == "" {
-      return false
+      return false, "emptyStem"
     }
     if strings.Contains(prevGenLow, stem) {
-      return false
+      return false, "stemReferenced=" + stem
     }
   }
-  return true
+  return true, ""
+}
+
+func firstDiffSnippet(a string, b string) string {
+  minLen := len(a)
+  if len(b) < minLen {
+    minLen = len(b)
+  }
+  diffPos := minLen
+  for i := 0; i < minLen; i++ {
+    if a[i] != b[i] {
+      diffPos = i
+      break
+    }
+  }
+  start := diffPos - 40
+  if start < 0 {
+    start = 0
+  }
+  clip := func(s string) string {
+    if start >= len(s) {
+      return ""
+    }
+    end := start + 160
+    if end > len(s) {
+      end = len(s)
+    }
+    return strings.ReplaceAll(s[start:end], "\n", "\\n")
+  }
+  return fmt.Sprintf("normDiff@%d cur=%q prev=%q", diffPos, clip(a), clip(b))
 }
 
 func extractForeignTypeSet(batText string) map[string]bool {
