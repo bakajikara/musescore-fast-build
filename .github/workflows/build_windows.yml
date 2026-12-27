@@ -1,5 +1,5 @@
 name: "Build: Windows"
-run-name: "${{ format('Windows: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', inputs.windows_portable && inputs.windows_x64 && 'portable+x64' || (inputs.windows_x64 && 'x64' || 'portable'), inputs.nodes || '20', inputs.coordinators || '8', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+run-name: "${{ format('Windows: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', inputs.windows_portable && inputs.windows_x64 && 'x64+portable' || (inputs.windows_x64 && 'x64' || 'portable'), inputs.nodes || '20', inputs.coordinators || '8', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
   workflow_dispatch:
@@ -229,11 +229,11 @@ jobs:
           fi
 
           TARGETS_LIST=()
-          if [ "$BUILD_PORTABLE" = "true" ]; then
-            TARGETS_LIST+=("windows_portable")
-          fi
           if [ "$BUILD_X64" = "true" ]; then
             TARGETS_LIST+=("windows_x64")
+          fi
+          if [ "$BUILD_PORTABLE" = "true" ]; then
+            TARGETS_LIST+=("windows_portable")
           fi
           PRIMARY_TARGET="${TARGETS_LIST[0]}"
           SECONDARY_TARGET="${TARGETS_LIST[1]:-}"
@@ -1362,6 +1362,8 @@ jobs:
           SET REPO_ROOT=%CD%
           cd build.release
 
+          IF "%IS_PRIMARY%"=="true" IF NOT "%SECONDARY_TARGET%"=="" copy /Y fbuild.bff fbuild.raw.bff >nul
+
           SET LRELEASE_ARGS=
           IF "%IS_PRIMARY%"=="true" SET LRELEASE_ARGS=-lrelease-cache-dir "%LRELEASE_CACHE_DIR%" -lrelease-version "%LRELEASE_VERSION%" -lrelease-pending-out "%RUNNER_TEMP%\lrelease-pending.json"
 
@@ -1459,8 +1461,9 @@ jobs:
           :MAYBE_SECOND_TARGET
           IF "%SECONDARY_TARGET%"=="" GOTO PRIMARY_SHUTDOWN
 
-          ECHO === Building secondary Windows target (%SECONDARY_TARGET%) using shared warm cache ===
-          IF EXIST build.release RMDIR /S /Q build.release
+          ECHO === Building secondary Windows target (%SECONDARY_TARGET%) reusing unchanged %PRIMARY_TARGET% artifacts ===
+          IF EXIST build.release.prev RMDIR /S /Q build.release.prev
+          IF EXIST build.release MOVE build.release build.release.prev || GOTO PRIMARY_FAIL
           IF EXIST build.install RMDIR /S /Q build.install
 
           SET CUR_TARGET=%SECONDARY_TARGET%
@@ -1517,6 +1520,8 @@ jobs:
             -lrelease-cache-dir "%LRELEASE_CACHE_DIR%" ^
             -lrelease-version "%LRELEASE_VERSION%" ^
             -lrelease-pending-out "%RUNNER_TEMP%\lrelease-pending-2.json" ^
+            -reuse-libs-from "%REPO_ROOT%\build.release.prev" ^
+            -reuse-repo-root "%REPO_ROOT%" ^
             -shard-count 1 ^
             -shard-index 1 ^
             -stats-out "%RUNNER_TEMP%\fbuild-stats-2.json" ^
@@ -1533,6 +1538,7 @@ jobs:
           MOVE build.install "out\%SECONDARY_TARGET%" || GOTO PRIMARY_FAIL
 
           :PRIMARY_SHUTDOWN
+          IF EXIST "%REPO_ROOT%\build.release.prev" RMDIR /S /Q "%REPO_ROOT%\build.release.prev"
           IF "%SYNC_STARTED%"=="true" (
             python3 "%RUNNER_TEMP%\shard_sync.py" --mode mark-done --port %CONTROL_PORT%
             ping -n 3 127.0.0.1 >nul
@@ -1543,6 +1549,7 @@ jobs:
           GOTO BUILD_DONE
 
           :PRIMARY_FAIL
+          IF EXIST "%REPO_ROOT%\build.release.prev" RMDIR /S /Q "%REPO_ROOT%\build.release.prev"
           IF "%SYNC_STARTED%"=="true" (
             python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %CONTROL_PORT%
             ECHO === Shard Sync Log ===

@@ -41,6 +41,8 @@ type rewriteOptions struct {
   emitPhase3BFF         bool
   lreleaseCacheDir      string
   lreleaseVersion       string
+  reuseLibsFrom         string
+  reuseRepoRoot         string
 }
 
 type rewriteResult struct {
@@ -68,6 +70,9 @@ type rewriteResult struct {
   shardLibs            []string
   shardLibOutputs      []string
   stubbedRemoteLibs    int
+  reusedLibs           int
+  reusedObjLists       int
+  reusedHardlinks      int
 }
 
 type buildStats struct {
@@ -114,6 +119,8 @@ func main() {
   lreleaseCacheDir := flag.String("lrelease-cache-dir", "", "optional cache directory for precompiled .qm translation files")
   lreleaseVersion := flag.String("lrelease-version", "", "version/hash string for lrelease cache key invalidation")
   lreleasePendingOut := flag.String("lrelease-pending-out", "", "optional path to write JSON manifest of cache-missed .qm targets to store after build")
+  reuseLibsFrom := flag.String("reuse-libs-from", "", "optional previous sibling build directory to reuse unchanged .lib and standalone .obj outputs from")
+  reuseRepoRoot := flag.String("reuse-repo-root", "", "optional repository root for transitive header scanning when -reuse-libs-from is set")
   flag.Parse()
 
   if flag.NArg() != 1 {
@@ -137,6 +144,8 @@ func main() {
     emitPhase3BFF:         strings.TrimSpace(*phase3BFFOut) != "",
     lreleaseCacheDir:      strings.TrimSpace(*lreleaseCacheDir),
     lreleaseVersion:       strings.TrimSpace(*lreleaseVersion),
+    reuseLibsFrom:         strings.TrimSpace(*reuseLibsFrom),
+    reuseRepoRoot:         strings.TrimSpace(*reuseRepoRoot),
   }
   if *extraFilesPath != "" {
     extras, err := readLinesFile(*extraFilesPath)
@@ -216,7 +225,7 @@ func main() {
   }
 
   fmt.Printf(
-    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; lrelease cache %d hits / %d misses; shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
+    "fbuild-unity-order: materialized %d unity files (%d written, %d volatile isolated) across %d ObjectList blocks; fixed %d ObjectNode refs; updated %d MSVC compilers; emitted %d compile-deps, %d export-codegen, %d export-deps aliases and decoupled %d compile lib deps (%d in Exec); wrapped %d autogen Execs; lrelease cache %d hits / %d misses; reused %d libs, %d objlists (%d files); shard=%d/%d (%d libs, %d stubbed, %d phase3 link targets); totals=%d objects, %d libs\n",
     res.unityCount,
     res.writtenFiles,
     res.isolatedVolatile,
@@ -231,6 +240,9 @@ func main() {
     res.wrappedAutogenExecs,
     res.lreleaseHits,
     res.lreleaseMisses,
+    res.reusedLibs,
+    res.reusedObjLists,
+    res.reusedHardlinks,
     opts.shardIndex,
     opts.shardCount,
     len(res.shardLibs),
@@ -361,6 +373,16 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     i = blockEnd + 1
   }
 
+  // Compute reusable .lib and standalone .obj outputs from a previous sibling build directory.
+  var reuse reusePlan
+  if opts.reuseLibsFrom != "" {
+    var err error
+    reuse, err = buildReusePlan(content, bffDir, opts.reuseLibsFrom, opts.reuseRepoRoot, objFilesByList)
+    if err != nil {
+      return rewriteResult{}, err
+    }
+  }
+
   shardCount := opts.shardCount
   shardIndex := opts.shardIndex
   if shardCount <= 1 {
@@ -395,7 +417,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
 
   // Pass 3: update Settings WorkerConnectionLimit, MSVC Compiler_C/Compiler_CXX ExtraFiles,
   // fix direct .obj refs in Exec()/Alias(), decouple compile-time static Library barriers,
-  // stub remote Libraries on Primary when sharding, and count Library() blocks.
+  // stub remote or reused Libraries/ObjectLists, and count Library() blocks.
   var output []string
   fixedObjRefs := 0
   updatedMSVC := 0
@@ -445,25 +467,47 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       continue
     }
 
-    if opts.decoupleCompileLibs && objListStartRe.MatchString(afterPass2[i]) {
-      blockEnd, err := findBlockEnd(afterPass2, i+1)
-      if err != nil {
-        return rewriteResult{}, fmt.Errorf("ObjectList at line %d: %w", i+1, err)
+    if om := objListStartRe.FindStringSubmatch(afterPass2[i]); om != nil {
+      objIndent := om[1]
+      objName := om[2]
+      if reusedOuts, ok := reuse.reusedObjLists[objName]; ok {
+        blockEnd, err := findBlockEnd(afterPass2, i+1)
+        if err != nil {
+          return rewriteResult{}, fmt.Errorf("ObjectList at line %d: %w", i+1, err)
+        }
+        output = append(output, formatAliasBlock(objIndent, objName, reusedOuts)...)
+        i = blockEnd + 1
+        continue
       }
-      rewritten, decoupled, err := decoupleObjectListPreBuildDeps(afterPass2[i:blockEnd+1], i, graph)
-      if err != nil {
-        return rewriteResult{}, err
+      if opts.decoupleCompileLibs {
+        blockEnd, err := findBlockEnd(afterPass2, i+1)
+        if err != nil {
+          return rewriteResult{}, fmt.Errorf("ObjectList at line %d: %w", i+1, err)
+        }
+        rewritten, decoupled, err := decoupleObjectListPreBuildDeps(afterPass2[i:blockEnd+1], i, graph)
+        if err != nil {
+          return rewriteResult{}, err
+        }
+        decoupledDeps += decoupled
+        output = append(output, rewritten...)
+        i = blockEnd + 1
+        continue
       }
-      decoupledDeps += decoupled
-      output = append(output, rewritten...)
-      i = blockEnd + 1
-      continue
     }
 
     if lm := libraryStartRe.FindStringSubmatch(afterPass2[i]); lm != nil {
       libIndent := lm[1]
       libName := lm[2]
       totalLibraries++
+      if reusedOut, ok := reuse.reusedLibs[libName]; ok {
+        blockEnd, err := findBlockEnd(afterPass2, i+1)
+        if err != nil {
+          return rewriteResult{}, fmt.Errorf("Library at line %d: %w", i+1, err)
+        }
+        output = append(output, formatAliasBlock(libIndent, libName, []string{reusedOut})...)
+        i = blockEnd + 1
+        continue
+      }
       if opts.decoupleCompileLibs {
         blockEnd, err := findBlockEnd(afterPass2, i+1)
         if err != nil {
@@ -668,6 +712,9 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
     shardLibs:            plan.ownLibs,
     shardLibOutputs:      plan.ownLibOutputs,
     stubbedRemoteLibs:    stubbedRemoteLibs,
+    reusedLibs:           len(reuse.reusedLibs),
+    reusedObjLists:       len(reuse.reusedObjLists),
+    reusedHardlinks:      reuse.hardlinkedFiles,
   }, nil
 }
 

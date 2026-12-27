@@ -17,6 +17,7 @@ SKIP_TOP_DIRS = {
     "_ci",
     ".git",
     "build.release",
+    "build.release.prev",
     "build.install",
     "build.artifacts",
     "out",
