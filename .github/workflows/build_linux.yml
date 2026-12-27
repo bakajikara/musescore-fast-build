@@ -1463,7 +1463,7 @@ jobs:
             SF_VERSION_BEFORE=$(tr -d '\r\n' < "share/sound/SF_VERSION")
           fi
 
-          if [ "$IS_PRIMARY" = "true" ] && [ "$BUILD_LINUX_X64" = "true" ] && [ -f "./tools/translations/run_lupdate.sh" ]; then
+          if [ "$IS_PRIMARY" = "true" ] && [ -f "./tools/translations/run_lupdate.sh" ]; then
             PATH="${QT_ROOT_DIR}/bin:${PATH}" bash ./tools/translations/run_lupdate.sh
           fi
 
@@ -1684,7 +1684,7 @@ jobs:
           fi
 
           LRELEASE_ARGS=()
-          if [ "$IS_PRIMARY" = "true" ] && [ "$PRIMARY_TARGET" = "linux_x64" ]; then
+          if [ "$IS_PRIMARY" = "true" ]; then
             LRELEASE_ARGS=(
               -lrelease-cache-dir "$LRELEASE_CACHE_DIR"
               -lrelease-version "$LRELEASE_VERSION"
@@ -1734,12 +1734,10 @@ jobs:
               SYNC_STARTED="true"
             fi
             run_fbuild "${RUNNER_TEMP}/fbuild-stats.json" fbuild.bff all
-            if [ "$PRIMARY_TARGET" = "linux_x64" ]; then
-              python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
-                --mode save-lrelease \
-                --pending-json "${RUNNER_TEMP}/lrelease-pending.json" \
-                --cache-dir "$LRELEASE_CACHE_DIR" | tee "${RUNNER_TEMP}/lrelease-save.log"
-            fi
+            python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+              --mode save-lrelease \
+              --pending-json "${RUNNER_TEMP}/lrelease-pending.json" \
+              --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
             cd "$REPO_ROOT"
             if [ "$PRIMARY_TARGET" = "linux_x64" ] || [ "$PRIMARY_TARGET" = "vtest" ]; then
               package_appimage_target "$PRIMARY_TARGET" "$PRIMARY_BDIR"
@@ -1780,12 +1778,10 @@ jobs:
               fbuild -config fbuild.bff -cache -summary all
             fi
 
-            if [ "$PRIMARY_TARGET" = "linux_x64" ]; then
-              python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
-                --mode save-lrelease \
-                --pending-json "${RUNNER_TEMP}/lrelease-pending.json" \
-                --cache-dir "$LRELEASE_CACHE_DIR" | tee "${RUNNER_TEMP}/lrelease-save.log"
-            fi
+            python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+              --mode save-lrelease \
+              --pending-json "${RUNNER_TEMP}/lrelease-pending.json" \
+              --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
 
             echo "=== Primary Phase 4 (${PRIMARY_TARGET}): Waiting briefly for secondary cache delta sync ==="
             python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait --done-file "$CACHE_DONE" --timeout 90 || echo "Warning: timed out waiting for secondary cache delta"
@@ -1863,6 +1859,9 @@ jobs:
                 -worker-connection-limit 32 \
                 -decouple-compile-libs \
                 -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache" \
+                -lrelease-cache-dir "$LRELEASE_CACHE_DIR" \
+                -lrelease-version "$LRELEASE_VERSION" \
+                -lrelease-pending-out "${RUNNER_TEMP}/lrelease-pending-${extra_target}.json" \
                 "${REUSE_ARGS[@]}" \
                 -shard-count 1 \
                 -shard-index 1 \
@@ -1870,6 +1869,10 @@ jobs:
                 fbuild.bff
 
               run_fbuild "${RUNNER_TEMP}/fbuild-stats-${extra_target}.json" fbuild.bff all
+              python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+                --mode save-lrelease \
+                --pending-json "${RUNNER_TEMP}/lrelease-pending-${extra_target}.json" \
+                --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
               cd "$REPO_ROOT"
               if [ "$extra_target" = "vtest" ]; then
                 package_appimage_target "$extra_target" "$EXTRA_BDIR"
