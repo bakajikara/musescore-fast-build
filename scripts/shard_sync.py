@@ -388,7 +388,8 @@ def send_libs(
     shard_idx: int,
     manifest_path: str,
     build_dir: str,
-    retry_sec: float = 180.0,
+    retry_sec: float = 120.0,
+    build_job_name: str = "",
 ) -> dict[str, Any]:
     """Archive this shard's .lib outputs and upload them to Primary."""
     with open(manifest_path, "r", encoding="utf-8") as fh:
@@ -423,8 +424,9 @@ def send_libs(
             retry_sec=retry_sec,
         )
         t_total = time.monotonic() - t0
+        job_label = f" (job '{build_job_name}')" if build_job_name else ""
         print(
-            f"Uploaded shard {shard_idx} libs to {primary_ip}:{port}: "
+            f"Uploaded shard {shard_idx} libs to {primary_ip}:{port}{job_label}: "
             f"{added} files ({raw_mb:.1f} MiB -> {tar_mb:.1f} MiB gz, pack {t_pack:.2f}s, total {t_total:.2f}s)",
             flush=True,
         )
@@ -475,6 +477,7 @@ def send_cache_delta(
     qmlcache_dir: str,
     retry_sec: float = 60.0,
     autogen_cache_dir: str = "",
+    build_job_name: str = "",
 ) -> dict[str, Any]:
     """Upload only newly created FASTBuild, qmlcachegen, and autogen cache files to Primary."""
     before_fbuild: set[str] = set()
@@ -523,8 +526,9 @@ def send_cache_delta(
             retry_sec=retry_sec,
         )
         elapsed = time.monotonic() - t0
+        job_label = f" (job '{build_job_name}')" if build_job_name else ""
         print(
-            f"Uploaded shard {shard_idx} cache delta to {primary_ip}:{port}: "
+            f"Uploaded shard {shard_idx} cache delta to {primary_ip}:{port}{job_label}: "
             f"{added} new files ({tar_mb:.1f} MiB in {elapsed:.2f}s)",
             flush=True,
         )
@@ -767,7 +771,8 @@ def wait_for_primary_done(
                 consecutive_misses = 0
                 if not seen_server:
                     seen_server = True
-                    print(f"Connected to Primary control server at {primary_ip}:{port}", flush=True)
+                    job_label = f", job '{build_job_name}'" if build_job_name else ""
+                    print(f"Connected to Primary control server at {primary_ip}:{port}{job_label}", flush=True)
                 if status.get("done"):
                     return "done:control_done"
             elif seen_server:
@@ -868,6 +873,7 @@ def main() -> int:
             manifest_path=args.manifest,
             build_dir=args.build_dir,
             retry_sec=args.timeout,
+            build_job_name=args.build_job_name,
         )
         return 0
 
@@ -890,6 +896,7 @@ def main() -> int:
             qmlcache_dir=args.qmlcache_dir,
             retry_sec=args.timeout,
             autogen_cache_dir=args.autogen_cache_dir,
+            build_job_name=args.build_job_name,
         )
         return 0
 
@@ -916,7 +923,8 @@ def main() -> int:
             build_step_name=args.build_step_name,
             timeout_sec=args.timeout,
         )
-        print(f"Primary build finished ({reason}); exiting wait-done.", flush=True)
+        job_label = f" (job '{args.build_job_name}')" if args.build_job_name else ""
+        print(f"Primary{job_label} build finished ({reason}); exiting wait-done.", flush=True)
         return 0
 
     if args.mode == "shutdown":

@@ -1266,6 +1266,7 @@ jobs:
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
           SHARD_WEIGHTS: ${{ steps.elect.outputs.shard_weights }}
           PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
+          PRIMARY_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
           SECONDARY_JOB_NAMES: ${{ steps.elect.outputs.secondary_job_names }}
           TARGET_REF: ${{ needs.prepare.outputs.ref }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
@@ -1573,11 +1574,11 @@ jobs:
             "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary shard_%SHARD_INDEX% || exit /b 1
           )
 
-          ECHO === Secondary Shard %SHARD_INDEX%: Uploading .lib files to Primary (%PRIMARY_IP%:%CONTROL_PORT%) ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-libs --primary-ip "%PRIMARY_IP%" --port %CONTROL_PORT% --shard %SHARD_INDEX% --manifest "%RUNNER_TEMP%\shard-manifest.json" --build-dir "%CD%" --timeout 180 || exit /b 1
+          ECHO === Secondary Shard %SHARD_INDEX%: Uploading .lib files to Primary (%PRIMARY_IP%:%CONTROL_PORT%, job '%PRIMARY_JOB_NAME%') ===
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-libs --primary-ip "%PRIMARY_IP%" --port %CONTROL_PORT% --shard %SHARD_INDEX% --manifest "%RUNNER_TEMP%\shard-manifest.json" --build-dir "%CD%" --build-job-name "%PRIMARY_JOB_NAME%" --timeout 180 || exit /b 1
 
-          ECHO === Secondary Shard %SHARD_INDEX%: Uploading new cache entries to Primary (%PRIMARY_IP%:%CONTROL_PORT%) ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-cache --primary-ip "%PRIMARY_IP%" --port %CONTROL_PORT% --shard %SHARD_INDEX% --snapshot "%CACHE_SNAP%" --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --timeout 90 || ECHO Warning: cache delta upload skipped
+          ECHO === Secondary Shard %SHARD_INDEX%: Uploading new cache entries to Primary (%PRIMARY_IP%:%CONTROL_PORT%, job '%PRIMARY_JOB_NAME%') ===
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-cache --primary-ip "%PRIMARY_IP%" --port %CONTROL_PORT% --shard %SHARD_INDEX% --snapshot "%CACHE_SNAP%" --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --build-job-name "%PRIMARY_JOB_NAME%" --timeout 90 || ECHO Warning: cache delta upload skipped
 
           :BUILD_DONE
 

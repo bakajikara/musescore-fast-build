@@ -37,8 +37,8 @@ jobs:
       publish_release: true
       release_tag: nightly
 
-  linux:
-    name: Linux
+  linux_x64:
+    name: Linux (x64)
     needs: windows
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/build_linux.yml
@@ -47,8 +47,45 @@ jobs:
       repository: musescore/MuseScore
       ref: main
       linux_x64: true
-      vtest: true
+      vtest: false
+      utest: false
+      nodes: "20"
+      coordinators: "8"
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      publish_release: true
+      release_tag: nightly
+      upload_build_artifacts: false
+
+  linux_utest:
+    name: Linux (utest warmup)
+    needs: linux_x64
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: musescore/MuseScore
+      ref: main
+      linux_x64: false
+      vtest: false
       utest: true
+      nodes: "20"
+      coordinators: "8"
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      publish_release: false
+      upload_build_artifacts: false
+
+  linux_vtest:
+    name: Linux (vtest + PNGs)
+    needs: linux_utest
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: musescore/MuseScore
+      ref: main
+      linux_x64: false
+      vtest: true
+      utest: false
       nodes: "20"
       coordinators: "8"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
@@ -56,3 +93,4 @@ jobs:
       release_tag: nightly
       run_vtest: true
       publish_vtest_pngs: true
+      upload_build_artifacts: false

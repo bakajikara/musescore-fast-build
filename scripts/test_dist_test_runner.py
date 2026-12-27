@@ -262,6 +262,27 @@ sys.exit(0 if idx != "1" else 0)
                 server.shutdown()
                 server.server_close()
 
+    def test_utest_claim_affinity_and_local_preference(self) -> None:
+        tasks = [
+            {"task_id": 0, "binary_rel": "heavy_tests", "gtest_total_shards": 8},
+            {"task_id": 1, "binary_rel": "medium_tests", "gtest_total_shards": 4},
+            {"task_id": 2, "binary_rel": "tiny_tests", "gtest_total_shards": 1},
+            {"task_id": 3, "binary_rel": "medium_tests", "gtest_total_shards": 4},
+        ]
+        state = dtr.QueueCoordinatorState("utest", tasks)
+
+        # Primary (is_local=True) should claim the 1-shard tiny binary first.
+        local_claim = state.claim("node-01", [], is_local=True)
+        self.assertEqual(local_claim["task"]["task_id"], 2)
+
+        # Remote worker with medium_tests already cached should reuse medium_tests before heavy_tests.
+        cached_claim = state.claim("node-02", [], is_local=False, cached_binaries=["medium_tests"])
+        self.assertEqual(cached_claim["task"]["task_id"], 1)
+
+        # Remote worker with no cache should pick the heaviest remaining multi-shard suite.
+        fresh_claim = state.claim("node-03", [], is_local=False, cached_binaries=[])
+        self.assertEqual(fresh_claim["task"]["task_id"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

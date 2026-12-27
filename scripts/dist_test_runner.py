@@ -245,8 +245,14 @@ class QueueCoordinatorState:
         if self.total_tasks == 0:
             self.done_event.set()
 
-    def claim(self, worker_id: str, active_binaries: list[str]) -> dict[str, Any]:
-        """Claim the next eligible task, avoiding same-binary CWD collisions on one node."""
+    def claim(
+        self,
+        worker_id: str,
+        active_binaries: list[str],
+        is_local: bool = False,
+        cached_binaries: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Claim the next eligible task with binary affinity and local-small-test preference."""
         with self._lock:
             if not self.pending and not self.in_flight:
                 return {"done": True}
@@ -254,15 +260,41 @@ class QueueCoordinatorState:
                 return {"wait": True}
 
             busy_set = {b for b in active_binaries if b}
-            chosen_idx = -1
-            for idx, task in enumerate(self.pending):
-                bin_rel = str(task.get("binary_rel") or "")
-                if not bin_rel or bin_rel not in busy_set:
-                    chosen_idx = idx
-                    break
-
-            if chosen_idx < 0:
+            cached_set = {b for b in (cached_binaries or []) if b}
+            eligible = [
+                idx
+                for idx, task in enumerate(self.pending)
+                if not str(task.get("binary_rel") or "") or str(task.get("binary_rel") or "") not in busy_set
+            ]
+            if not eligible:
                 return {"wait": True}
+
+            chosen_idx = eligible[0]
+            if self.suite == "utest":
+                if is_local:
+                    # Run lightweight 1-3 shard binaries locally on Primary to avoid network transfer overhead.
+                    chosen_idx = min(
+                        eligible,
+                        key=lambda i: (
+                            int(self.pending[i].get("gtest_total_shards") or 1),
+                            i,
+                        ),
+                    )
+                else:
+                    # Remote workers first reuse already-downloaded binaries, otherwise claim heaviest multi-shard suites.
+                    cached_eligible = [
+                        i for i in eligible if str(self.pending[i].get("binary_rel") or "") in cached_set
+                    ]
+                    if cached_eligible:
+                        chosen_idx = cached_eligible[0]
+                    else:
+                        chosen_idx = max(
+                            eligible,
+                            key=lambda i: (
+                                int(self.pending[i].get("gtest_total_shards") or 1),
+                                -i,
+                            ),
+                        )
 
             task = self.pending.pop(chosen_idx)
             self.in_flight[int(task["task_id"])] = (task, worker_id, time.monotonic())
@@ -447,7 +479,14 @@ def start_test_server(
                     return
                 worker_id = str(req.get("worker_id") or "worker")
                 active_bins = [str(b) for b in (req.get("active_binaries") or [])]
-                resp = state.claim(worker_id, active_bins)
+                cached_bins = [str(b) for b in (req.get("cached_binaries") or [])]
+                is_local = bool(req.get("is_local", False))
+                resp = state.claim(
+                    worker_id,
+                    active_bins,
+                    is_local=is_local,
+                    cached_binaries=cached_bins,
+                )
                 self._send_json(200, resp)
                 return
 
@@ -649,7 +688,8 @@ def _run_utest_worker_pool(
     env_base = _base_test_env(qt_dir)
     env_base["QT_QPA_PLATFORM"] = "minimal:enable_fonts"
 
-    dl_lock = threading.Lock()
+    dl_guard = threading.Lock()
+    dl_locks: dict[str, threading.Lock] = {}
     downloaded: set[str] = set()
     active_lock = threading.Lock()
     active_bins: set[str] = set()
@@ -658,7 +698,9 @@ def _run_utest_worker_pool(
         full_path = _safe_join(abs_build, binary_rel)
         if is_local:
             return full_path
-        with dl_lock:
+        with dl_guard:
+            bin_lock = dl_locks.setdefault(binary_rel, threading.Lock())
+        with bin_lock:
             if binary_rel in downloaded and os.path.isfile(full_path):
                 return full_path
             params = {"path": binary_rel}
@@ -666,20 +708,30 @@ def _run_utest_worker_pool(
                 params["compress"] = "zstd"
             q = urllib.parse.urlencode(params)
             _download_to_file(host, port, f"/file?{q}", full_path, make_exec=True)
-            downloaded.add(binary_rel)
+            with dl_guard:
+                downloaded.add(binary_rel)
             return full_path
 
     def worker_loop() -> None:
         while True:
             with active_lock:
                 busy_list = sorted(active_bins)
+            with dl_guard:
+                cached_list = sorted(downloaded)
             try:
                 status, raw = _http_request(
                     host,
                     port,
                     "POST",
                     "/claim",
-                    body=json.dumps({"worker_id": worker_id, "active_binaries": busy_list}).encode("utf-8"),
+                    body=json.dumps(
+                        {
+                            "worker_id": worker_id,
+                            "active_binaries": busy_list,
+                            "cached_binaries": cached_list,
+                            "is_local": is_local,
+                        }
+                    ).encode("utf-8"),
                     timeout=30.0,
                 )
             except (OSError, http.client.HTTPException):
@@ -1284,14 +1336,19 @@ def _run_worker(args: argparse.Namespace) -> int:
     if not args.primary_ip:
         print("::error::--primary-ip is required for worker role", file=sys.stderr)
         return 1
-    print(f"Connecting to Primary test server at {args.primary_ip}:{args.port} ({args.suite})...", flush=True)
+    job_label = f", job '{args.primary_job_name}'" if args.primary_job_name else ""
+    print(f"Connecting to Primary test server at {args.primary_ip}:{args.port}{job_label} ({args.suite})...", flush=True)
     if not _wait_for_server(
         args.primary_ip,
         args.port,
         timeout_sec=args.wait_timeout,
         primary_job_name=args.primary_job_name,
     ):
-        print("Primary test server did not accept tasks (already completed or unavailable); exiting.", flush=True)
+        print(
+            f"Primary test server ({args.primary_ip}:{args.port}{job_label}) did not accept tasks "
+            "(already completed or unavailable); exiting.",
+            flush=True,
+        )
         return 0
 
     if args.suite == "utest":
@@ -1313,7 +1370,7 @@ def _run_worker(args: argparse.Namespace) -> int:
             _download_to_file(args.primary_ip, args.port, "/appimage", appimage_dst, make_exec=True)
         except (OSError, http.client.HTTPException, RuntimeError) as exc:
             print(
-                f"Primary test server stopped during AppImage download ({exc}); "
+                f"Primary test server ({args.primary_ip}:{args.port}{job_label}) stopped during AppImage download ({exc}); "
                 "all vtest tasks likely already completed — exiting cleanly.",
                 flush=True,
             )
