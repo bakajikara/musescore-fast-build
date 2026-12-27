@@ -179,6 +179,49 @@ class TestShardSync(unittest.TestCase):
             )
         self.assertEqual(reason, "done:control_done")
 
+    def test_send_libs_gzip_fallback_when_zstd_missing(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            primary_build = os.path.join(tmp, "p_build")
+            sec_build = os.path.join(tmp, "s2_build")
+            os.makedirs(primary_build)
+            os.makedirs(os.path.join(sec_build, "lib"))
+            lib_path = os.path.join(sec_build, "lib", "libsample.a")
+            payload = b"ARCHIVE-DATA" * 1024
+            with open(lib_path, "wb") as fh:
+                fh.write(payload)
+
+            manifest_path = os.path.join(tmp, "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                json.dump({"shard_index": 2, "shard_count": 2, "libraries": [lib_path]}, fh)
+
+            port = _free_tcp_port()
+            state = shard_sync.SyncState(expected_shards=1)
+            server = shard_sync.start_sync_server(
+                port=port,
+                build_dir=primary_build,
+                fbuild_cache_dir="",
+                qmlcache_dir="",
+                state=state,
+            )
+            try:
+                with mock.patch("shard_sync.shutil.which", return_value=None):
+                    resp = shard_sync.send_libs(
+                        primary_ip="127.0.0.1",
+                        port=port,
+                        shard_idx=2,
+                        manifest_path=manifest_path,
+                        build_dir=sec_build,
+                        retry_sec=5.0,
+                    )
+                self.assertTrue(resp["ok"])
+                with open(os.path.join(primary_build, "lib", "libsample.a"), "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+            finally:
+                shard_sync.send_shutdown(port)
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

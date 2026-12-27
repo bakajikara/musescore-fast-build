@@ -75,8 +75,9 @@ def extract_tar_stream(
     dest_map: dict[str, str],
     default_dest: str | None = None,
     skip_existing: bool = False,
+    encoding: str = "",
 ) -> tuple[int, int]:
-    """Stream-extract regular files from a tar or gzip-compressed tar payload."""
+    """Stream-extract regular files from a raw, gzip, or zstd-compressed tar payload."""
     if content_length <= 0:
         return 0, 0
 
@@ -84,67 +85,125 @@ def extract_tar_stream(
     files_extracted = 0
     bytes_extracted = 0
 
-    with tarfile.open(fileobj=limited, mode="r|*") as tf:
-        for member in tf:
-            if not member.isfile():
-                continue
-            raw_name = member.name.lstrip("./")
-            target_dir = default_dest
-            rel_name = raw_name
+    enc = (encoding or "").strip().lower()
+    zstd_proc: subprocess.Popen[bytes] | None = None
+    feeder_thread: threading.Thread | None = None
+    feeder_err: list[BaseException] = []
 
-            if dest_map:
-                matched = False
-                for prefix, mapped_dir in dest_map.items():
-                    pref_slash = prefix.rstrip("/") + "/"
-                    if raw_name.startswith(pref_slash):
-                        target_dir = mapped_dir
-                        rel_name = raw_name[len(pref_slash) :]
-                        matched = True
+    if enc == "zstd":
+        zstd_exe = shutil.which("zstd")
+        if not zstd_exe:
+            raise RuntimeError("received zstd-encoded archive but zstd binary is not installed")
+        zstd_proc = subprocess.Popen(
+            [zstd_exe, "-d", "-T0", "-q", "-c"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert zstd_proc.stdin is not None and zstd_proc.stdout is not None
+
+        def _feed_zstd() -> None:
+            try:
+                assert zstd_proc is not None and zstd_proc.stdin is not None
+                while True:
+                    chunk = limited.read(1024 * 1024)
+                    if not chunk:
                         break
-                if not matched and target_dir is None:
+                    zstd_proc.stdin.write(chunk)
+            except BaseException as exc:  # noqa: BLE001
+                feeder_err.append(exc)
+            finally:
+                try:
+                    if zstd_proc is not None and zstd_proc.stdin is not None:
+                        zstd_proc.stdin.close()
+                except OSError:
+                    pass
+
+        feeder_thread = threading.Thread(target=_feed_zstd, daemon=True)
+        feeder_thread.start()
+        tar_stream: Any = zstd_proc.stdout
+        tar_mode = "r|"
+    else:
+        tar_stream = limited
+        tar_mode = "r|*"
+
+    try:
+        with tarfile.open(fileobj=tar_stream, mode=tar_mode) as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                raw_name = member.name.lstrip("./")
+                target_dir = default_dest
+                rel_name = raw_name
+
+                if dest_map:
+                    matched = False
+                    for prefix, mapped_dir in dest_map.items():
+                        pref_slash = prefix.rstrip("/") + "/"
+                        if raw_name.startswith(pref_slash):
+                            target_dir = mapped_dir
+                            rel_name = raw_name[len(pref_slash) :]
+                            matched = True
+                            break
+                    if not matched and target_dir is None:
+                        continue
+
+                if target_dir is None:
                     continue
 
-            if target_dir is None:
-                continue
+                dest_path = safe_target_path(target_dir, rel_name)
+                src_fh = tf.extractfile(member)
+                if src_fh is None:
+                    continue
 
-            dest_path = safe_target_path(target_dir, rel_name)
-            src_fh = tf.extractfile(member)
-            if src_fh is None:
-                continue
+                if skip_existing and os.path.exists(dest_path):
+                    # Drain stream bytes for this member before advancing to the next header.
+                    while src_fh.read(1024 * 1024):
+                        pass
+                    continue
 
-            if skip_existing and os.path.exists(dest_path):
-                # Drain stream bytes for this member before advancing to the next header.
-                while src_fh.read(1024 * 1024):
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                tmp_path = f"{dest_path}.part.{threading.get_ident()}"
+                written = 0
+                try:
+                    with open(tmp_path, "wb") as out_fh:
+                        while True:
+                            buf = src_fh.read(1024 * 1024)
+                            if not buf:
+                                break
+                            out_fh.write(buf)
+                            written += len(buf)
+                    os.replace(tmp_path, dest_path)
+                    if os.name != "nt" and (member.mode & 0o111):
+                        try:
+                            os.chmod(dest_path, member.mode & 0o777)
+                        except OSError:
+                            pass
+                except BaseException:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    raise
+
+                files_extracted += 1
+                bytes_extracted += written
+    finally:
+        if zstd_proc is not None:
+            if zstd_proc.stdout is not None:
+                try:
+                    while zstd_proc.stdout.read(65536):
+                        pass
+                    zstd_proc.stdout.close()
+                except OSError:
                     pass
-                continue
-
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            tmp_path = f"{dest_path}.part.{threading.get_ident()}"
-            written = 0
-            try:
-                with open(tmp_path, "wb") as out_fh:
-                    while True:
-                        buf = src_fh.read(1024 * 1024)
-                        if not buf:
-                            break
-                        out_fh.write(buf)
-                        written += len(buf)
-                os.replace(tmp_path, dest_path)
-                if os.name != "nt" and (member.mode & 0o111):
-                    try:
-                        os.chmod(dest_path, member.mode & 0o777)
-                    except OSError:
-                        pass
-            except BaseException:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                raise
-
-            files_extracted += 1
-            bytes_extracted += written
+            if feeder_thread is not None:
+                feeder_thread.join(timeout=30.0)
+            rc = zstd_proc.wait()
+            if feeder_err:
+                raise feeder_err[0]
+            if rc != 0:
+                raise RuntimeError(f"zstd decompression failed with exit code {rc}")
 
     # Drain any remaining padding bytes from the HTTP request body.
     while limited.read(65536):
@@ -270,6 +329,7 @@ def start_sync_server(
                 return
             shard_idx = int(shard_vals[0])
 
+            archive_encoding = (self.headers.get("X-Archive-Encoding") or "").strip().lower()
             t0 = time.monotonic()
             try:
                 if parsed.path == "/upload-libs":
@@ -279,6 +339,7 @@ def start_sync_server(
                         dest_map={},
                         default_dest=build_dir,
                         skip_existing=False,
+                        encoding=archive_encoding,
                     )
                     count, complete = state.record_libs(shard_idx, files, total_bytes)
                     elapsed = time.monotonic() - t0
@@ -307,6 +368,7 @@ def start_sync_server(
                         dest_map=dest_map,
                         default_dest=None,
                         skip_existing=True,
+                        encoding=archive_encoding,
                     )
                     count, complete = state.record_cache(shard_idx, files, total_bytes)
                     elapsed = time.monotonic() - t0
@@ -341,6 +403,7 @@ def post_tar_file(
     endpoint: str,
     tar_path: str,
     retry_sec: float = 180.0,
+    archive_encoding: str = "",
 ) -> dict[str, Any]:
     """Stream a tar file from disk to Primary via HTTP POST with connection retries."""
     file_size = os.path.getsize(tar_path)
@@ -353,6 +416,8 @@ def post_tar_file(
             conn = http.client.HTTPConnection(primary_ip, port, timeout=120.0)
             conn.putrequest("POST", endpoint)
             conn.putheader("Content-Type", "application/x-tar")
+            if archive_encoding:
+                conn.putheader("X-Archive-Encoding", archive_encoding)
             conn.putheader("Content-Length", str(file_size))
             conn.putheader("Connection", "close")
             conn.endheaders()
@@ -391,27 +456,58 @@ def send_libs(
     retry_sec: float = 120.0,
     build_job_name: str = "",
 ) -> dict[str, Any]:
-    """Archive this shard's .lib outputs and upload them to Primary."""
+    """Archive this shard's .lib/.a outputs (preferring multi-threaded zstd) and upload to Primary."""
     with open(manifest_path, "r", encoding="utf-8") as fh:
         manifest = json.load(fh)
     libraries = manifest.get("libraries") or []
 
     t0 = time.monotonic()
-    with tempfile.NamedTemporaryFile(prefix=f"shard{shard_idx}-libs-", suffix=".tar.gz", delete=False) as tmp:
+    zstd_exe = shutil.which("zstd")
+    use_zstd = bool(zstd_exe)
+    suffix = ".tar.zst" if use_zstd else ".tar.gz"
+    with tempfile.NamedTemporaryFile(prefix=f"shard{shard_idx}-libs-", suffix=suffix, delete=False) as tmp:
         tar_path = tmp.name
 
     try:
         added = 0
         raw_bytes = 0
-        with tarfile.open(tar_path, mode="w:gz", compresslevel=1) as tf:
-            for lib_path in libraries:
-                rel_posix = normalize_rel_path(str(lib_path), build_dir)
-                full_path = os.path.join(build_dir, *rel_posix.split("/"))
-                if not os.path.isfile(full_path):
-                    raise FileNotFoundError(f"expected shard {shard_idx} library missing: {full_path}")
-                raw_bytes += os.path.getsize(full_path)
-                tf.add(full_path, arcname=rel_posix, recursive=False)
-                added += 1
+        resolved: list[tuple[str, str]] = []
+        for lib_path in libraries:
+            rel_posix = normalize_rel_path(str(lib_path), build_dir)
+            full_path = os.path.join(build_dir, *rel_posix.split("/"))
+            if not os.path.isfile(full_path):
+                raise FileNotFoundError(f"expected shard {shard_idx} library missing: {full_path}")
+            raw_bytes += os.path.getsize(full_path)
+            resolved.append((full_path, rel_posix))
+
+        if use_zstd and zstd_exe:
+            proc = subprocess.Popen(
+                [zstd_exe, "-1", "-T0", "-f", "-q", "-o", tar_path],
+                stdin=subprocess.PIPE,
+            )
+            assert proc.stdin is not None
+            try:
+                with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+                    for full_path, rel_posix in resolved:
+                        tf.add(full_path, arcname=rel_posix, recursive=False)
+                        added += 1
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"zstd compression failed with exit code {rc}")
+            enc_label = "zst"
+            archive_encoding = "zstd"
+        else:
+            with tarfile.open(tar_path, mode="w:gz", compresslevel=1) as tf:
+                for full_path, rel_posix in resolved:
+                    tf.add(full_path, arcname=rel_posix, recursive=False)
+                    added += 1
+            enc_label = "gz"
+            archive_encoding = ""
 
         tar_mb = os.path.getsize(tar_path) / (1024 * 1024)
         raw_mb = raw_bytes / (1024 * 1024)
@@ -422,12 +518,13 @@ def send_libs(
             endpoint=f"/upload-libs?shard={shard_idx}",
             tar_path=tar_path,
             retry_sec=retry_sec,
+            archive_encoding=archive_encoding,
         )
         t_total = time.monotonic() - t0
         job_label = f" (job '{build_job_name}')" if build_job_name else ""
         print(
             f"Uploaded shard {shard_idx} libs to {primary_ip}:{port}{job_label}: "
-            f"{added} files ({raw_mb:.1f} MiB -> {tar_mb:.1f} MiB gz, pack {t_pack:.2f}s, total {t_total:.2f}s)",
+            f"{added} files ({raw_mb:.1f} MiB -> {tar_mb:.1f} MiB {enc_label}, pack {t_pack:.2f}s, total {t_total:.2f}s)",
             flush=True,
         )
         return resp

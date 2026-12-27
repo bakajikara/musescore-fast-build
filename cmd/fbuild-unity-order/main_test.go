@@ -1443,6 +1443,77 @@ func TestRewriteBFFPrioritizesTestingEnvironmentBeforeSuiteEnvironment(t *testin
   }
 }
 
+func TestRewriteBFFShardingPinsHeaviestLibraryToPrimary(t *testing.T) {
+  tmpDir := t.TempDir()
+
+  input := strings.Join([]string{
+    "  ObjectList( 'engraving_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/engraving'",
+    "    .CompilerInputFiles = { '/s/e1.cpp', '/s/e2.cpp', '/s/e3.cpp', '/s/e4.cpp', '/s/e5.cpp', '/s/e6.cpp' }",
+    "  }",
+    "  Library( 'engraving' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'engraving_objs' }",
+    "    .LibrarianOutput = '/b/engraving/libengraving.a'",
+    "  }",
+    "  ObjectList( 'smallA_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/a'",
+    "    .CompilerInputFiles = { '/s/a1.cpp', '/s/a2.cpp' }",
+    "  }",
+    "  Library( 'smallA' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'smallA_objs' }",
+    "    .LibrarianOutput = '/b/a/libsmallA.a'",
+    "  }",
+    "  ObjectList( 'smallB_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/b'",
+    "    .CompilerInputFiles = { '/s/b1.cpp', '/s/b2.cpp' }",
+    "  }",
+    "  Library( 'smallB' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'smallB_objs' }",
+    "    .LibrarianOutput = '/b/b/libsmallB.a'",
+    "  }",
+    "  ObjectList( 'app_init_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/init'",
+    "    .CompilerInputFiles = { '/s/i1.cpp', '/s/i2.cpp', '/s/i3.cpp', '/s/i4.cpp', '/s/i5.cpp', '/s/i6.cpp', '/s/i7.cpp', '/s/i8.cpp' }",
+    "  }",
+    "  Executable( 'mscore' )",
+    "  {",
+    "    .Libraries = { 'app_init_objs', 'engraving', 'smallA', 'smallB' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'engraving', 'smallA', 'smallB', 'mscore' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    decoupleCompileLibs: true,
+    shardCount:          3,
+    shardIndex:          1,
+    shardWeights:        []float64{12.0, 10.0, 10.0},
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  hasEngraving := false
+  for _, lib := range res.shardLibs {
+    if lib == "engraving" {
+      hasEngraving = true
+    }
+  }
+  if !hasEngraving {
+    t.Fatalf("expected heaviest library 'engraving' to be pinned to Primary shard, got shardLibs=%v", res.shardLibs)
+  }
+}
+
 
 
 

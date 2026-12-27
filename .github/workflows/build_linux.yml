@@ -972,6 +972,7 @@ jobs:
           cp ./_ci/scripts/fbuild_delta_cache.py "${RUNNER_TEMP}/fbuild_delta_cache.py"
           cp ./_ci/scripts/rolling_release.py "${RUNNER_TEMP}/rolling_release.py"
           cp ./_ci/scripts/dist_test_runner.py "${RUNNER_TEMP}/dist_test_runner.py"
+          cp ./_ci/scripts/appdir_runtime_cache.py "${RUNNER_TEMP}/appdir_runtime_cache.py"
 
           if [ "$IS_BASE_BRANCH" != "true" ]; then
             if [ "$NEEDS_REL_CACHE" = "true" ]; then
@@ -1041,19 +1042,60 @@ jobs:
             return 1
           }
 
-          # 0) Point apt at the cached .deb archive directory and refresh metadata concurrently.
+          # 0) Point apt/apt-get at the cached .deb archive dir, disable slow fsync/man-db/needrestart,
+          # and install extra packages concurrently with source tarball downloads.
           mkdir -p "${APT_CACHE_DIR}/partial"
           sudo chmod 1777 "${APT_CACHE_DIR}" "${APT_CACHE_DIR}/partial"
           sudo tee /etc/apt/apt.conf.d/99-ci-cache.conf >/dev/null <<EOF
           Dir::Cache::archives "${APT_CACHE_DIR}";
           APT::Keep-Downloaded-Packages "true";
+          Binary::apt::APT::Keep-Downloaded-Packages "true";
           Acquire::Retries "3";
           Acquire::http::Timeout "20";
           Acquire::https::Timeout "20";
           EOF
+          sudo tee /etc/dpkg/dpkg.cfg.d/02-fast-ci >/dev/null <<'EOF'
+          force-unsafe-io
+          path-exclude=/usr/share/man/*
+          path-exclude=/usr/share/doc/*
+          path-exclude=/usr/share/groff/*
+          path-exclude=/usr/share/info/*
+          EOF
+          sudo rm -f /etc/apt/apt.conf.d/99needrestart || true
+          export DEBIAN_FRONTEND=noninteractive
+          export NEEDRESTART_SUSPEND=1
           APT_DEBS_BEFORE=$(find "$APT_CACHE_DIR" -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l | tr -d ' ')
-          sudo apt-get update -qq &
-          PID_APT_UPD=$!
+
+          EXTRA_APT_PKGS=(
+            mold
+            patchelf
+            libgl1-mesa-dev
+            libegl1
+            libglu1-mesa-dev
+            libxkbcommon-dev
+            libxkbcommon-x11-0
+            libxcb-cursor0
+            libxcb-icccm4
+            libxcb-image0
+            libxcb-keysyms1
+            libxcb-randr0
+            libxcb-render-util0
+            libxcb-shape0
+            libxcb-xinerama0
+            libxcb-xkb1
+            libfontconfig1
+            libdbus-1-3
+          )
+          if [ "$IS_PRIMARY" = "true" ] && [ "$RUN_VTEST" = "true" ]; then
+            EXTRA_APT_PKGS+=(imagemagick)
+          fi
+
+          (
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+              apt-get install -y -qq --no-install-recommends "${EXTRA_APT_PKGS[@]}"
+          ) &
+          PID_APT_EXTRA=$!
 
           # 1) Download MuseScore and all non-doc submodules concurrently.
           download_tarball "$TARGET_REPO" "$COMMIT_SHA" "." "--exclude=*/dev-docs/*" &
@@ -1169,8 +1211,9 @@ jobs:
             if [ "$IS_PRIMARY" = "true" ] && { [ "$BUILD_LINUX_X64" = "true" ] || [ "$BUILD_VTEST" = "true" ]; }; then
               if [ ! -x "${TOOLS_CACHE_DIR}/appimage-tools/appimagetool" ] \
                 || [ ! -x "${TOOLS_CACHE_DIR}/appimage-tools/linuxdeploy" ] \
-                || [ ! -x "${TOOLS_CACHE_DIR}/appimage-tools/linuxdeploy-plugin-qt" ]; then
-                echo "Caching AppImage tools (appimagetool, linuxdeploy, linuxdeploy-plugin-qt)..."
+                || [ ! -x "${TOOLS_CACHE_DIR}/appimage-tools/linuxdeploy-plugin-qt" ] \
+                || [ ! -f "${TOOLS_CACHE_DIR}/appimage-tools/runtime-x86_64" ]; then
+                echo "Caching AppImage tools (appimagetool, runtime-x86_64, linuxdeploy, linuxdeploy-plugin-qt)..."
                 (
                   set -euo pipefail
                   mkdir -p "${TOOLS_CACHE_DIR}/appimage-tools"
@@ -1179,6 +1222,11 @@ jobs:
                       -o "${TOOLS_CACHE_DIR}/appimage-tools/appimagetool" \
                       "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
                     chmod +x "${TOOLS_CACHE_DIR}/appimage-tools/appimagetool"
+                  fi
+                  if [ ! -f "${TOOLS_CACHE_DIR}/appimage-tools/runtime-x86_64" ]; then
+                    curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
+                      -o "${TOOLS_CACHE_DIR}/appimage-tools/runtime-x86_64" \
+                      "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
                   fi
                   if [ ! -x "${TOOLS_CACHE_DIR}/appimage-tools/linuxdeploy" ]; then
                     curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
@@ -1307,7 +1355,7 @@ jobs:
             PID_WORKERS=$!
           fi
 
-          # Wait for source tarballs, submodules, and apt metadata.
+          # Wait for source tarballs, submodules, and concurrent extra apt packages.
           wait "$PID_MS"
           for idx in "${!SUB_PIDS[@]}"; do
             wait "${SUB_PIDS[$idx]}"
@@ -1317,41 +1365,17 @@ jobs:
             mkdir -p "$(dirname "$sub_path")"
             mv "$sub_tmp" "$sub_path"
           done
-          wait "$PID_APT_UPD"
+          wait "$PID_APT_EXTRA"
 
           QT_ROOT_DIR="${QT_BASE_DIR}/${QT_VERSION}/gcc_64"
           export QT_ROOT_DIR
 
-          # Run upstream Linux setup.sh plus mold and Qt/vtest runtime packages.
-          EXTRA_APT_PKGS=(
-            mold
-            libgl1-mesa-dev
-            libegl1
-            libglu1-mesa-dev
-            libxkbcommon-dev
-            libxkbcommon-x11-0
-            libxcb-cursor0
-            libxcb-icccm4
-            libxcb-image0
-            libxcb-keysyms1
-            libxcb-randr0
-            libxcb-render-util0
-            libxcb-shape0
-            libxcb-xinerama0
-            libxcb-xkb1
-            libfontconfig1
-            libdbus-1-3
-          )
-          if [ "$IS_PRIMARY" = "true" ] && [ "$RUN_VTEST" = "true" ]; then
-            EXTRA_APT_PKGS+=(imagemagick)
-          fi
-
+          # Run upstream Linux setup.sh (mold/patchelf/Qt runtime pkgs already installed above).
           SETUP_ARGS=(--arch x86_64)
           if [ "$BUILD_LINUX_X64" = "true" ]; then
             SETUP_ARGS+=(--build-pipewire)
           fi
           bash ./buildscripts/ci/linux/setup.sh "${SETUP_ARGS[@]}"
-          sudo apt-get install -y --no-install-recommends "${EXTRA_APT_PKGS[@]}"
 
           APT_DEBS_AFTER=$(find "$APT_CACHE_DIR" -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l | tr -d ' ')
           APT_CACHE_UPDATED="false"
@@ -1388,14 +1412,32 @@ jobs:
             echo "${TOOLS_CACHE_DIR}/cmake/bin" >> "$GITHUB_PATH"
           fi
 
-          # Populate cached AppImage tools into $HOME/build_tools so make_appimage.sh skips GitHub downloads.
+          # Populate cached AppImage tools into $HOME/build_tools so make_appimage.sh skips GitHub downloads,
+          # and wrap appimagetool to use zstd squashfs compression + cached runtime-x86_64.
           if [ "$IS_PRIMARY" = "true" ] && [ -x "${TOOLS_CACHE_DIR}/appimage-tools/appimagetool" ]; then
             mkdir -p "$HOME/build_tools/appimagetool" "$HOME/build_tools/linuxdeploy"
-            cp -f "${TOOLS_CACHE_DIR}/appimage-tools/appimagetool" "$HOME/build_tools/appimagetool/appimagetool"
+            cp -f "${TOOLS_CACHE_DIR}/appimage-tools/appimagetool" "$HOME/build_tools/appimagetool/appimagetool.real"
             cp -f "${TOOLS_CACHE_DIR}/appimage-tools/linuxdeploy" "$HOME/build_tools/linuxdeploy/linuxdeploy"
             cp -f "${TOOLS_CACHE_DIR}/appimage-tools/linuxdeploy-plugin-qt" "$HOME/build_tools/linuxdeploy/linuxdeploy-plugin-qt"
+            RUNTIME_FILE="${TOOLS_CACHE_DIR}/appimage-tools/runtime-x86_64"
+            cat > "$HOME/build_tools/appimagetool/appimagetool" <<EOF
+          #!/usr/bin/env bash
+          for arg in "\$@"; do
+            case "\$arg" in
+              --version|-V|--help|-h)
+                exec "$HOME/build_tools/appimagetool/appimagetool.real" "\$@"
+                ;;
+            esac
+          done
+          EXTRA_ARGS=(--comp zstd)
+          if [ -f "${RUNTIME_FILE}" ]; then
+            EXTRA_ARGS+=(--runtime-file "${RUNTIME_FILE}")
+          fi
+          exec "$HOME/build_tools/appimagetool/appimagetool.real" "\${EXTRA_ARGS[@]}" "\$@"
+          EOF
             chmod +x \
               "$HOME/build_tools/appimagetool/appimagetool" \
+              "$HOME/build_tools/appimagetool/appimagetool.real" \
               "$HOME/build_tools/linuxdeploy/linuxdeploy" \
               "$HOME/build_tools/linuxdeploy/linuxdeploy-plugin-qt"
           fi
@@ -1574,16 +1616,61 @@ jobs:
               sed <"${REPO_ROOT}/${bdir}/install_manifest.txt" >"install_manifest.txt" -rn 's/.*(share\/)(applications|icons|man|metainfo|mime)(.*)/\1\2\3/p'
             )
 
+            export DISABLE_COPYRIGHT_FILES_DEPLOYMENT=1
+            local rt_cache_dir="${META_CACHE_DIR}/appdir-runtime/${target}"
+            local rt_key
+            rt_key=$(python3 "${RUNNER_TEMP}/appdir_runtime_cache.py" \
+              --mode key \
+              --appdir "$install_dir" \
+              --target "$target" \
+              --qt-version "$QT_VERSION" \
+              --make-appimage "${REPO_ROOT}/buildscripts/ci/linux/tools/make_appimage.sh" \
+              --repo-dir "$REPO_ROOT" \
+              --extra "qtmod=${QT_MODULES_HASH}")
+            echo "AppDir runtime key (${target}): ${rt_key}"
+
+            local out_appimage
+            if [ "$target" = "linux_x64" ]; then
+              out_appimage="out/MuseScore-Studio-Linux-x86_64.AppImage"
+            else
+              out_appimage="out/MuseScore-Studio-Linux-vtest.AppImage"
+            fi
+
+            if [ -x "$HOME/build_tools/appimagetool/appimagetool" ] \
+              && python3 "${RUNNER_TEMP}/appdir_runtime_cache.py" \
+                --mode restore \
+                --appdir "$install_dir" \
+                --cache-dir "$rt_cache_dir" \
+                --key "$rt_key"; then
+              mkdir -p out build.artifacts
+              "$HOME/build_tools/appimagetool/appimagetool" --no-appstream "$install_dir" "$out_appimage"
+              return 0
+            fi
+
+            local pre_snap="${RUNNER_TEMP}/appdir-pre-${target}.json"
+            python3 "${RUNNER_TEMP}/appdir_runtime_cache.py" \
+              --mode snapshot-pre \
+              --appdir "$install_dir" \
+              --out "$pre_snap"
+
             if [ "$target" = "linux_x64" ]; then
               bash ./buildscripts/ci/linux/package.sh --arch x86_64 --build-pipewire
               local built_app
               built_app=$(ls -1t build.artifacts/MuseScore-Studio-*.AppImage | grep -v 'vtest' | head -n 1)
-              cp -f "$built_app" "out/MuseScore-Studio-Linux-x86_64.AppImage"
+              cp -f "$built_app" "$out_appimage"
             elif [ "$target" = "vtest" ]; then
               bash ./buildscripts/ci/linux/tools/make_appimage.sh "$install_dir" "MuseScore-Studio-vtest.AppImage"
               mv "$(dirname "$install_dir")/MuseScore-Studio-vtest.AppImage" "build.artifacts/MuseScore-Studio-vtest.AppImage"
-              cp -f "build.artifacts/MuseScore-Studio-vtest.AppImage" "out/MuseScore-Studio-Linux-vtest.AppImage"
+              cp -f "build.artifacts/MuseScore-Studio-vtest.AppImage" "$out_appimage"
             fi
+
+            python3 "${RUNNER_TEMP}/appdir_runtime_cache.py" \
+              --mode save \
+              --appdir "$install_dir" \
+              --pre-snapshot "$pre_snap" \
+              --cache-dir "$rt_cache_dir" \
+              --key "$rt_key"
+            echo "true" > "${RUNNER_TEMP}/appdir-runtime-updated.flag"
           }
 
           configure_target() {
@@ -1592,6 +1679,14 @@ jobs:
             local fb_cache="$3"
             local pre_extracted="$4"
             local skel_dir="${CMAKE_SKELETON_DIR}/${target}"
+            local linker_flags="-fuse-ld=mold"
+            local linker_tag="mold-${MOLD_VER}"
+            if [ "$target" = "linux_x64" ]; then
+              # Strip DWARF debug sections during mold link for linux_x64 (installed with --strip anyway).
+              linker_flags="-fuse-ld=mold -Wl,--strip-debug"
+              linker_tag="mold-${MOLD_VER}-strip-debug"
+            fi
+
             local cfg_hash
             cfg_hash=$(python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
               --mode hash \
@@ -1600,7 +1695,7 @@ jobs:
               --extra "qt=${QT_VERSION}" \
               --extra "qtmod=${QT_MODULES_HASH}" \
               --extra "gcc=${GCC_VER}" \
-              --extra "linker=mold-${MOLD_VER}" \
+              --extra "linker=${linker_tag}" \
               --extra "cmake=${CMAKE_VER}")
             echo "CMake config hash (${target}): ${cfg_hash}"
 
@@ -1638,7 +1733,7 @@ jobs:
               --revision "$MUSESCORE_REVISION" \
               --target-ref "$TARGET_REF" \
               --cache-path "$fb_cache" \
-              --linker-flags=-fuse-ld=mold
+              --linker-flags="${linker_flags}"
 
             if [ "$IS_PRIMARY" = "true" ]; then
               python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
@@ -2241,6 +2336,7 @@ jobs:
             || [ "$CLEAN_CACHE" = "true" ] \
             || [ "${TOOLS_UPDATED:-false}" = "true" ] \
             || [ -f "${RUNNER_TEMP}/cmake-skeleton-updated.flag" ] \
+            || [ -f "${RUNNER_TEMP}/appdir-runtime-updated.flag" ] \
             || [ "${QML_MISSES:-0}" -gt 0 ] \
             || [ "${AUTOGEN_MISSES:-0}" -gt 0 ] \
             || [ "${LRELEASE_SAVED:-0}" -gt 0 ]; then
