@@ -206,6 +206,56 @@ class TestElectCoordinator(unittest.TestCase):
         self.assertEqual(out["role"], "worker")
         self.assertEqual(out["primary_job_name"], "__ALL_COORDINATORS__")
 
+    def test_zone_cloud_parsing(self) -> None:
+        self.assertEqual(elect_coordinator._zone_cloud("aws:us-east-1"), "aws")
+        self.assertEqual(elect_coordinator._zone_cloud("azure:ord"), "azure")
+        self.assertEqual(elect_coordinator._zone_cloud("derp:iad"), "derp")
+        self.assertEqual(elect_coordinator._zone_cloud("unknown"), "unknown")
+        self.assertEqual(elect_coordinator._zone_cloud(""), "unknown")
+
+    def test_assign_cluster_roles_keeps_all_coordinators_in_same_zone_or_cloud(self) -> None:
+        # Minority AWS nodes are faster, but Azure has enough nodes for all K=3 coordinators.
+        entries = [
+            {"node": 1, "ip": "100.0.0.1", "score": 320.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 2, "ip": "100.0.0.2", "score": 310.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 3, "ip": "100.0.0.3", "score": 250.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 4, "ip": "100.0.0.4", "score": 245.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 5, "ip": "100.0.0.5", "score": 240.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 6, "ip": "100.0.0.6", "score": 235.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 7, "ip": "100.0.0.7", "score": 230.0, "cpu": "EPYC", "zone": "azure:ord"},
+        ]
+        res = elect_coordinator.assign_cluster_roles(entries, coordinator_count=3)
+        self.assertEqual(res["coordinator_zone"], "azure:ord")
+        self.assertEqual([c["node"] for c in res["coordinators"]], [3, 4, 5])
+        all_workers = {w for c in res["coordinators"] for w in c["worker_nodes"]}
+        self.assertEqual(all_workers, {1, 2, 6, 7})
+
+        # No single zone has K=3, so election falls back to a cloud with >= K nodes (azure).
+        split_regions = [
+            {"node": 1, "ip": "100.0.0.1", "score": 330.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 2, "ip": "100.0.0.2", "score": 320.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 3, "ip": "100.0.0.3", "score": 260.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 4, "ip": "100.0.0.4", "score": 255.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 5, "ip": "100.0.0.5", "score": 250.0, "cpu": "EPYC", "zone": "azure:iad"},
+            {"node": 6, "ip": "100.0.0.6", "score": 245.0, "cpu": "EPYC", "zone": "azure:iad"},
+        ]
+        res_cloud = elect_coordinator.assign_cluster_roles(split_regions, coordinator_count=3)
+        self.assertEqual(res_cloud["coordinator_zone"], "azure")
+        self.assertEqual([c["node"] for c in res_cloud["coordinators"]], [3, 4, 5])
+
+        # When multiple zones each have >= K nodes, choose the zone with the highest top-K score sum.
+        two_full_zones = [
+            {"node": 1, "ip": "100.0.0.1", "score": 300.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 2, "ip": "100.0.0.2", "score": 295.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 3, "ip": "100.0.0.3", "score": 290.0, "cpu": "EPYC", "zone": "aws:us-east-1"},
+            {"node": 4, "ip": "100.0.0.4", "score": 260.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 5, "ip": "100.0.0.5", "score": 255.0, "cpu": "EPYC", "zone": "azure:ord"},
+            {"node": 6, "ip": "100.0.0.6", "score": 250.0, "cpu": "EPYC", "zone": "azure:ord"},
+        ]
+        res_fast_zone = elect_coordinator.assign_cluster_roles(two_full_zones, coordinator_count=3)
+        self.assertEqual(res_fast_zone["coordinator_zone"], "aws:us-east-1")
+        self.assertEqual([c["node"] for c in res_fast_zone["coordinators"]], [1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

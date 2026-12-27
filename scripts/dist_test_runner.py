@@ -559,7 +559,7 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
     tmp_path = f"{dest_path}.part.{os.getpid()}.{threading.get_ident()}"
     zst_tmp = f"{tmp_path}.zst"
-    conn = http.client.HTTPConnection(host, port, timeout=180.0)
+    conn = http.client.HTTPConnection(host, port, timeout=20.0)
     try:
         conn.request("GET", path, headers={"Connection": "close"})
         resp = conn.getresponse()

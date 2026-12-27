@@ -126,6 +126,77 @@ def run_cpu_benchmark(duration_sec: float = 0.25, workers: int | None = None) ->
     return round(total_mb / elapsed, 2)
 
 
+def detect_network_zone(relay: str = "") -> str:
+    """Detect cloud provider and region/relay locality for minimizing cross-cloud DERP hops."""
+    cloud = "unknown"
+    region = ""
+
+    if os.name != "nt":
+        for dmi_path in (
+            "/sys/class/dmi/id/sys_vendor",
+            "/sys/class/dmi/id/bios_vendor",
+            "/sys/class/dmi/id/product_name",
+        ):
+            if not os.path.isfile(dmi_path):
+                continue
+            try:
+                with open(dmi_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    val = fh.read().strip().lower()
+            except OSError:
+                continue
+            if "amazon" in val or "ec2" in val:
+                cloud = "aws"
+                break
+            if "microsoft" in val:
+                cloud = "azure"
+                break
+            if "google" in val:
+                cloud = "gcp"
+                break
+
+        for src_path in ("/etc/apt/sources.list.d/ubuntu.sources", "/etc/apt/sources.list"):
+            if not os.path.isfile(src_path):
+                continue
+            try:
+                with open(src_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read().lower()
+            except OSError:
+                continue
+            if ".ec2.archive.ubuntu.com" in text:
+                if cloud == "unknown":
+                    cloud = "aws"
+                for token in text.split():
+                    marker = ".ec2.archive.ubuntu.com"
+                    if marker in token:
+                        host_part = token.split("://")[-1].split("/")[0]
+                        cand = host_part[: -len(marker)].strip(".")
+                        if cand:
+                            region = cand
+                            break
+                break
+            if cloud == "unknown" and "azure.archive.ubuntu.com" in text:
+                cloud = "azure"
+                break
+
+    clean_relay = relay.strip().lower()
+    if cloud != "unknown" and region:
+        return f"{cloud}:{region}"
+    if cloud != "unknown" and clean_relay:
+        return f"{cloud}:{clean_relay}"
+    if cloud != "unknown":
+        return cloud
+    if clean_relay:
+        return f"derp:{clean_relay}"
+    return "unknown"
+
+
+def _zone_cloud(zone: str) -> str:
+    clean = (zone or "").strip().lower()
+    if not clean or clean == "unknown":
+        return "unknown"
+    return clean.split(":", 1)[0]
+
+
 def select_leader(entries: list[dict[str, Any]]) -> dict[str, Any]:
     """Select the single highest-scoring node, breaking ties by lowest node index."""
     if not entries:
@@ -139,7 +210,7 @@ def assign_cluster_roles(
     strategy: str = "fastest",
     total_nodes: int = 0,
 ) -> dict[str, Any]:
-    """Assign K coordinators and disjoint speed-balanced worker pools."""
+    """Assign K coordinators (preferring a single cloud/zone) and speed-balanced worker pools."""
     if not entries:
         raise ValueError("cannot assign roles from empty candidate list")
 
@@ -147,29 +218,89 @@ def assign_cluster_roles(
     k = max(1, min(int(coordinator_count), len(ranked)))
 
     normalized_strategy = (strategy or "fastest").strip().lower()
+    selected_zone = ""
     if normalized_strategy == "mid" and len(ranked) >= 2 * k:
         coordinators = ranked[k : 2 * k]
         workers = ranked[:k] + ranked[2 * k :]
     else:
         normalized_strategy = "fastest"
-        coordinators = ranked[:k]
-        workers = ranked[k:]
+        by_zone: dict[str, list[dict[str, Any]]] = {}
+        by_cloud: dict[str, list[dict[str, Any]]] = {}
+        for item in ranked:
+            z = str(item.get("zone") or "").strip().lower()
+            c = _zone_cloud(z)
+            if z and z != "unknown":
+                by_zone.setdefault(z, []).append(item)
+            if c != "unknown":
+                by_cloud.setdefault(c, []).append(item)
 
-    # Sort workers fastest-first and distribute them proportionally to coordinator speed.
+        # Keep all K coordinators in one cloud/zone when possible to avoid cross-cloud DERP hops.
+        if k > 1 and (len(by_zone) > 1 or len(by_cloud) > 1):
+            full_zones = [z for z, items in by_zone.items() if len(items) >= k]
+            full_clouds = [c for c, items in by_cloud.items() if len(items) >= k]
+            best_zone = ""
+            best_cloud = ""
+            if full_zones:
+                best_zone = max(
+                    full_zones,
+                    key=lambda z: (sum(float(x["score"]) for x in by_zone[z][:k]), len(by_zone[z]), z),
+                )
+                best_cloud = _zone_cloud(best_zone)
+                selected_zone = best_zone
+            elif full_clouds:
+                best_cloud = max(
+                    full_clouds,
+                    key=lambda c: (sum(float(x["score"]) for x in by_cloud[c][:k]), len(by_cloud[c]), c),
+                )
+                selected_zone = best_cloud
+            elif by_cloud:
+                best_cloud = max(
+                    by_cloud.keys(),
+                    key=lambda c: (len(by_cloud[c]), sum(float(x["score"]) for x in by_cloud[c][:k]), c),
+                )
+                selected_zone = best_cloud
+
+            def coord_tier(item: dict[str, Any]) -> int:
+                z = str(item.get("zone") or "").strip().lower()
+                c = _zone_cloud(z)
+                if best_zone and z == best_zone:
+                    return 0
+                if best_cloud and c == best_cloud:
+                    return 1
+                return 2
+
+            locality_ranked = sorted(
+                ranked,
+                key=lambda item: (coord_tier(item), -float(item["score"]), int(item["node"])),
+            )
+            coordinators = locality_ranked[:k]
+            workers = locality_ranked[k:]
+        else:
+            coordinators = ranked[:k]
+            workers = ranked[k:]
+            if len(by_zone) == 1:
+                selected_zone = next(iter(by_zone))
+
+    # Sort workers fastest-first and distribute them proportionally to coordinator speed
+    # with a mild locality preference for same-cloud coordinators.
     workers_sorted = sorted(workers, key=lambda item: (-float(item["score"]), int(item["node"])))
     coord_caps = [max(0.01, float(item["score"])) for item in coordinators]
+    coord_clouds = [_zone_cloud(str(item.get("zone") or "")) for item in coordinators]
     shard_worker_nodes: list[list[int]] = [[] for _ in range(k)]
     shard_worker_sums: list[float] = [0.0 for _ in range(k)]
     worker_to_shard: dict[str, int] = {}
 
     for worker in workers_sorted:
         w_score = max(0.01, float(worker["score"]))
+        w_cloud = _zone_cloud(str(worker.get("zone") or ""))
         best_idx = 0
-        best_ratio = (shard_worker_sums[0] + w_score) / coord_caps[0]
-        for idx in range(1, k):
+        best_metric = float("inf")
+        for idx in range(k):
             ratio = (shard_worker_sums[idx] + w_score) / coord_caps[idx]
-            if ratio < best_ratio:
-                best_ratio = ratio
+            if w_cloud != "unknown" and coord_clouds[idx] == w_cloud:
+                ratio *= 0.85
+            if ratio < best_metric:
+                best_metric = ratio
                 best_idx = idx
         shard_worker_nodes[best_idx].append(int(worker["node"]))
         shard_worker_sums[best_idx] += float(worker["score"])
@@ -202,6 +333,7 @@ def assign_cluster_roles(
                 "ip": str(coord["ip"]),
                 "score": float(coord["score"]),
                 "cpu": str(coord["cpu"]),
+                "zone": str(coord.get("zone") or "unknown"),
                 "worker_nodes": shard_worker_nodes[idx],
                 "worker_speed_sum": round(shard_worker_sums[idx], 2),
             }
@@ -210,6 +342,7 @@ def assign_cluster_roles(
     return {
         "strategy": normalized_strategy,
         "coordinator_count": k,
+        "coordinator_zone": selected_zone,
         "coordinators": shard_entries,
         "worker_to_shard": worker_to_shard,
     }
@@ -248,6 +381,18 @@ def get_tailscale_exe() -> str:
     if found:
         return found
     return r"C:\Program Files\Tailscale\tailscale.exe"
+
+
+def get_tailscale_self_relay() -> str:
+    """Return this node's nearest Tailscale DERP relay code (e.g. 'iad', 'ord'), or empty string."""
+    try:
+        ts_exe = get_tailscale_exe()
+        out = subprocess.check_output([ts_exe, "status", "--json"], text=True)
+        data = json.loads(out)
+        self_info = data.get("Self") or {}
+        return str(self_info.get("Relay") or "").strip().lower()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
 
 
 def get_tailscale_peers(prefix: str) -> tuple[str, dict[int, str]]:
@@ -452,12 +597,14 @@ def run_referee_election(
                         "ip": str(resp.get("ip") or ip),
                         "score": float(resp["score"]),
                         "cpu": str(resp.get("cpu") or "unknown"),
+                        "zone": str(resp.get("zone") or "unknown"),
                     }
                     if first_peer_time is None:
                         first_peer_time = time.time()
                     print(
                         f"Collected score ({len(scores)}/{total_nodes}): "
-                        f"node {node_idx} ({ip}) = {scores[node_idx]['score']:.2f} MB/s [{scores[node_idx]['cpu']}]",
+                        f"node {node_idx} ({ip}) = {scores[node_idx]['score']:.2f} MB/s "
+                        f"[{scores[node_idx]['cpu']}, zone={scores[node_idx]['zone']}]",
                         flush=True,
                     )
 
@@ -476,6 +623,7 @@ def run_referee_election(
         "status": "decided",
         "strategy": assignment["strategy"],
         "coordinator_count": assignment["coordinator_count"],
+        "coordinator_zone": assignment.get("coordinator_zone") or "",
         "leader_node": int(primary["node"]),
         "leader_ip": str(primary["ip"]),
         "leader_score": float(primary["score"]),
@@ -487,11 +635,12 @@ def run_referee_election(
     state.set_decision(decision)
 
     coord_desc = ", ".join(
-        f"S{c['shard_index']}=node {c['node']} ({c['score']:.2f} MB/s, {len(c['worker_nodes'])}w)"
+        f"S{c['shard_index']}=node {c['node']} ({c['score']:.2f} MB/s, {c.get('zone', 'unknown')}, {len(c['worker_nodes'])}w)"
         for c in assignment["coordinators"]
     )
+    zone_note = f", zone={assignment['coordinator_zone']}" if assignment.get("coordinator_zone") else ""
     print(
-        f"Election decided ({len(ordered)}/{total_nodes} participants, strategy={assignment['strategy']}): {coord_desc}",
+        f"Election decided ({len(ordered)}/{total_nodes} participants, strategy={assignment['strategy']}{zone_note}): {coord_desc}",
         flush=True,
     )
 
@@ -713,8 +862,8 @@ def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
     lines.extend(
         [
             "",
-            "| Rank | Node | Score (MB/s) | CPU Model | Role |",
-            "|---:|---|---:|---|---|",
+            "| Rank | Node | Score (MB/s) | Zone | CPU Model | Role |",
+            "|---:|---|---:|---|---|---|",
         ]
     )
     leader_node = int(decision["leader_node"])
@@ -736,9 +885,10 @@ def write_summary(decision: dict[str, Any], total_nodes: int) -> None:
                 role_label = f"Worker (Shard {assigned_shard})"
             else:
                 role_label = "Worker"
+        z_label = str(item.get("zone") or "unknown")
         lines.append(
             f"| {rank} | `{format_node_job_name(n_idx, total_nodes)}` | "
-            f"`{float(item['score']):.2f}` | `{item['cpu']}` | {role_label} |"
+            f"`{float(item['score']):.2f}` | `{z_label}` | `{item['cpu']}` | {role_label} |"
         )
     lines.append("")
 
@@ -871,15 +1021,17 @@ def main() -> int:
     cpu_model = detect_cpu_model()
     score = run_cpu_benchmark(duration_sec=bench_sec)
     self_ip, _ = get_tailscale_peers(prefix)
+    self_zone = detect_network_zone(get_tailscale_self_relay())
     self_entry = {
         "node": node_idx,
         "ip": self_ip,
         "score": score,
         "cpu": cpu_model,
+        "zone": self_zone,
     }
     print(
         f"Local benchmark: {format_node_job_name(node_idx, total_nodes)} ({self_ip}) = "
-        f"{score:.2f} MB/s [{cpu_model}]",
+        f"{score:.2f} MB/s [{cpu_model}, zone={self_zone}]",
         flush=True,
     )
 
