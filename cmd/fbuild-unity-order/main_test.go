@@ -1605,28 +1605,31 @@ func TestClangNoRewriteIncludes(t *testing.T) {
     "{",
     "  .Executable = '/usr/bin/clang'",
     "}",
+    ".Compiler_C = 'Compiler_C'",
     "Compiler( 'Compiler_CXX' )",
     "{",
     "  .Executable = '/usr/bin/clang++'",
     "}",
+    ".Compiler_CXX = 'Compiler_CXX'",
     "Compiler( 'Compiler_OBJCXX' )",
     "{",
     "  .Executable = '/usr/bin/clang++'",
     "  .ClangRewriteIncludes = true",
     "}",
+    ".Compiler_OBJCXX = 'Compiler_OBJCXX'",
     "Compiler( 'Compiler_Other' )",
     "{",
     "  .Executable = '/usr/bin/custom'",
     "}",
     "ObjectList( 'cpp_objs' )",
     "{",
-    "  .Compiler = 'Compiler_CXX'",
+    "  .Compiler = .Compiler_CXX",
     "  .CompilerOptions = '-std=c++17 -c \"%1\" -o \"%2\"'",
     "  .CompilerInputFiles = { '/src/foo.cpp' }",
     "}",
     "ObjectList( 'vst_mm_objs' )",
     "{",
-    "  .Compiler = 'Compiler_CXX'",
+    "  .Compiler = .Compiler_CXX",
     "  .CompilerOptions = '-fobjc-arc -c \"%1\" -o \"%2\"'",
     "  .CompilerInputFiles = { '/src/vst3sdk/module_mac.mm' }",
     "}",
@@ -1658,8 +1661,15 @@ func TestClangNoRewriteIncludes(t *testing.T) {
   if strings.Count(res.bffContent, ".ClangRewriteIncludes = true") != 3 {
     t.Fatalf("expected 3 .ClangRewriteIncludes = true entries, got:\n%s", res.bffContent)
   }
-  if !strings.Contains(res.bffContent, "Compiler( 'Compiler_C_Rewrite' )") || !strings.Contains(res.bffContent, "Compiler( 'Compiler_CXX_Rewrite' )") {
-    t.Fatalf("expected Compiler_C_Rewrite and Compiler_CXX_Rewrite blocks, got:\n%s", res.bffContent)
+  for _, expected := range []string{
+    "Compiler( 'Compiler_C_Rewrite' )",
+    ".Compiler_C_Rewrite = 'Compiler_C_Rewrite'",
+    "Compiler( 'Compiler_CXX_Rewrite' )",
+    ".Compiler_CXX_Rewrite = 'Compiler_CXX_Rewrite'",
+  } {
+    if !strings.Contains(res.bffContent, expected) {
+      t.Fatalf("expected %s in rewritten BFF, got:\n%s", expected, res.bffContent)
+    }
   }
 
   cppIdx := strings.Index(res.bffContent, "ObjectList( 'cpp_objs' )")
@@ -1669,13 +1679,13 @@ func TestClangNoRewriteIncludes(t *testing.T) {
   if cppIdx < 0 || vstIdx < 0 || objcIdx < 0 || allIdx < 0 {
     t.Fatalf("missing expected ObjectList/Alias blocks:\n%s", res.bffContent)
   }
-  if !strings.Contains(res.bffContent[cppIdx:vstIdx], ".Compiler = 'Compiler_CXX'") {
-    t.Fatalf("expected plain C++ ObjectList to stay on Compiler_CXX:\n%s", res.bffContent[cppIdx:vstIdx])
+  if !strings.Contains(res.bffContent[cppIdx:vstIdx], ".Compiler = .Compiler_CXX\n") {
+    t.Fatalf("expected plain C++ ObjectList to stay on .Compiler_CXX:\n%s", res.bffContent[cppIdx:vstIdx])
   }
-  if !strings.Contains(res.bffContent[vstIdx:objcIdx], ".Compiler = 'Compiler_CXX_Rewrite'") {
-    t.Fatalf("expected .mm/-fobjc-arc ObjectList to use Compiler_CXX_Rewrite:\n%s", res.bffContent[vstIdx:objcIdx])
+  if !strings.Contains(res.bffContent[vstIdx:objcIdx], ".Compiler = .Compiler_CXX_Rewrite\n") {
+    t.Fatalf("expected .mm/-fobjc-arc ObjectList to use .Compiler_CXX_Rewrite:\n%s", res.bffContent[vstIdx:objcIdx])
   }
-  if !strings.Contains(res.bffContent[objcIdx:allIdx], ".Compiler = 'Compiler_C_Rewrite'") {
-    t.Fatalf("expected .m ObjectList to use Compiler_C_Rewrite:\n%s", res.bffContent[objcIdx:allIdx])
+  if !strings.Contains(res.bffContent[objcIdx:allIdx], ".Compiler = 'Compiler_C_Rewrite'\n") {
+    t.Fatalf("expected .m ObjectList with literal compiler to use 'Compiler_C_Rewrite':\n%s", res.bffContent[objcIdx:allIdx])
   }
 }

@@ -104,6 +104,7 @@ var (
   execStartRe           = regexp.MustCompile(`^(\s*)Exec\(\s*(?:'([^']*)')?\s*\)\s*$`)
   aliasStartRe          = regexp.MustCompile(`^(\s*)Alias\(\s*'([^']+)'\s*\)\s*$`)
   assignStrRe           = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*'([^']*)'\s*$`)
+  assignVarRe           = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*\.([A-Za-z0-9_]+)\s*$`)
   assignBoolRe          = regexp.MustCompile(`^\s*\.([A-Za-z0-9_]+)\s*=\s*(true|false)\s*$`)
   assignIntRe           = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*[0-9]+\s*$`)
   assignArrRe           = regexp.MustCompile(`^(\s*)\.([A-Za-z0-9_]+)\s*=\s*(\{.*)?$`)
@@ -558,8 +559,10 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
         // Clone C/C++ compiler with -frewrite-includes enabled so Objective-C(++) files
         // compiled via Compiler_C/Compiler_CXX (e.g. vst3sdk module_mac.mm with -fobjc-arc)
         // keep Clang's rewrite-includes preprocessing.
-        rewriteClone = cloneCompilerBlock(block, compIndent, compName+"_Rewrite")
+        rewriteName := compName + "_Rewrite"
+        rewriteClone = cloneCompilerBlock(block, compIndent, rewriteName)
         rewriteClone = rewriteCompilerBoolProp(rewriteClone, "ClangRewriteIncludes", true)
+        rewriteClone = append(rewriteClone, fmt.Sprintf("%s.%s = '%s'", compIndent, rewriteName, rewriteName))
         hasRewriteCompiler[compName] = true
         block = rewriteCompilerBoolProp(block, "ClangRewriteIncludes", false)
       }
@@ -2720,8 +2723,24 @@ func blockUsesObjC(blockLines []string) (bool, error) {
 }
 
 func rewriteObjCCompilerIfNeeded(blockLines []string, hasRewriteCompiler map[string]bool) ([]string, error) {
-  comp := parseStringPropFromBlock(blockLines, "Compiler")
-  if comp == "" || !hasRewriteCompiler[comp] {
+  comp := ""
+  compLineIdx := -1
+  isVarRef := false
+  for i, line := range blockLines {
+    if vm := assignVarRe.FindStringSubmatch(line); vm != nil && vm[1] == "Compiler" {
+      comp = vm[2]
+      compLineIdx = i
+      isVarRef = true
+      break
+    }
+    if sm := assignStrRe.FindStringSubmatch(line); sm != nil && sm[1] == "Compiler" {
+      comp = sm[2]
+      compLineIdx = i
+      isVarRef = false
+      break
+    }
+  }
+  if comp == "" || compLineIdx < 0 || !hasRewriteCompiler[comp] {
     return blockLines, nil
   }
   usesObjC, err := blockUsesObjC(blockLines)
@@ -2731,12 +2750,12 @@ func rewriteObjCCompilerIfNeeded(blockLines []string, hasRewriteCompiler map[str
   targetComp := comp + "_Rewrite"
   out := make([]string, len(blockLines))
   copy(out, blockLines)
-  for i, line := range out {
-    if sm := assignStrRe.FindStringSubmatch(line); sm != nil && sm[1] == "Compiler" {
-      indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
-      out[i] = line[:indentLen] + ".Compiler = '" + targetComp + "'"
-      break
-    }
+  line := out[compLineIdx]
+  indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+  if isVarRef {
+    out[compLineIdx] = line[:indentLen] + ".Compiler = ." + targetComp
+  } else {
+    out[compLineIdx] = line[:indentLen] + ".Compiler = '" + targetComp + "'"
   }
   return out, nil
 }
