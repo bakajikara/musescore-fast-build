@@ -272,6 +272,53 @@ class TestElectCoordinator(unittest.TestCase):
         self.assertEqual(primary_out["other_secondary_ips"], "100.0.0.2,100.0.0.3")
         self.assertEqual(sec2_out["other_secondary_ips"], "100.0.0.1,100.0.0.3")
 
+    def test_detect_leader_via_github_api_scopes_to_current_caller(self) -> None:
+        import json
+        from unittest import mock
+
+        payload = {
+            "jobs": [
+                {
+                    "id": 100,
+                    "name": "Windows / node (02/20)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "runner_name": "GitHub Actions 102",
+                    "steps": [{"name": "Restore Qt cache", "status": "completed", "conclusion": "success"}],
+                },
+                {
+                    "id": 200,
+                    "name": "Linux / node (07/20)",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "runner_name": "GitHub Actions 207",
+                    "steps": [{"name": "Restore Qt cache", "status": "in_progress", "conclusion": None}],
+                },
+                {
+                    "id": 201,
+                    "name": "Linux / node (19/20)",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "runner_name": "GitHub Actions 219",
+                    "steps": [],
+                },
+            ]
+        }
+        env = {
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "RUNNER_NAME": "GitHub Actions 219",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("elect_coordinator.subprocess.check_output", return_value=json.dumps(payload)),
+        ):
+            decision = elect_coordinator.detect_leader_via_github_api(20)
+        self.assertIsNotNone(decision)
+        assert decision is not None
+        self.assertEqual(decision["leader_node"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()

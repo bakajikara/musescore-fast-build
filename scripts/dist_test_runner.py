@@ -606,6 +606,41 @@ def _download_to_file(host: str, port: int, path: str, dest_path: str, make_exec
         conn.close()
 
 
+def _job_caller_prefix(job_name: str) -> str:
+    """Return the reusable-workflow caller prefix before ' / ', or empty string."""
+    if " / " in job_name:
+        return job_name.rsplit(" / ", 1)[0]
+    return ""
+
+
+def _scope_jobs_to_current_caller(
+    jobs: list[dict[str, Any]],
+    runner_name: str = "",
+) -> list[dict[str, Any]]:
+    """Restrict run jobs to the caller workflow matching this runner."""
+    if not jobs:
+        return []
+
+    target_runner = (runner_name or os.environ.get("RUNNER_NAME", "")).strip()
+    caller_prefix: str | None = None
+
+    if target_runner:
+        runner_jobs = [j for j in jobs if str(j.get("runner_name") or "") == target_runner]
+        active_runner_jobs = [j for j in runner_jobs if j.get("status") == "in_progress"]
+        candidates = active_runner_jobs if active_runner_jobs else runner_jobs
+        if candidates:
+            self_job = max(candidates, key=lambda j: int(j.get("id") or 0))
+            caller_prefix = _job_caller_prefix(str(self_job.get("name") or ""))
+
+    if caller_prefix is None:
+        active_jobs = [j for j in jobs if j.get("status") == "in_progress"]
+        pool = active_jobs if active_jobs else jobs
+        newest_job = max(pool, key=lambda j: int(j.get("id") or 0))
+        caller_prefix = _job_caller_prefix(str(newest_job.get("name") or ""))
+
+    return [j for j in jobs if _job_caller_prefix(str(j.get("name") or "")) == caller_prefix]
+
+
 def _is_primary_job_finished(job_name: str) -> bool:
     """Return True if the Primary GitHub Actions job already completed."""
     if not job_name:
@@ -620,16 +655,27 @@ def _is_primary_job_finished(job_name: str) -> bool:
             [
                 "gh",
                 "api",
+                "--paginate",
+                "--slurp",
                 f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
             ],
             text=True,
             stderr=subprocess.DEVNULL,
         )
-        data = json.loads(out)
+        raw = json.loads(out)
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
 
-    for job in data.get("jobs") or []:
+    all_jobs: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for page in raw:
+            if isinstance(page, dict):
+                all_jobs.extend(page.get("jobs") or [])
+    elif isinstance(raw, dict):
+        all_jobs.extend(raw.get("jobs") or [])
+
+    scoped_jobs = _scope_jobs_to_current_caller(all_jobs)
+    for job in sorted(scoped_jobs, key=lambda item: int(item.get("id") or 0), reverse=True):
         name = str(job.get("name") or "")
         base_name = name.rsplit(" / ", 1)[-1]
         if name != job_name and base_name != job_name:

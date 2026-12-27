@@ -222,6 +222,99 @@ class TestShardSync(unittest.TestCase):
                 shard_sync.send_shutdown(port)
                 server.server_close()
 
+    def test_check_github_build_done_ignores_completed_earlier_caller_workflow(self) -> None:
+        from unittest import mock
+
+        pages = [
+            {
+                "jobs": [
+                    {
+                        "id": 100,
+                        "name": "Windows / node (05/20)",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "runner_name": "GitHub Actions 105",
+                        "steps": [],
+                    }
+                ]
+            },
+            {
+                "jobs": [
+                    {
+                        "id": 200,
+                        "name": "Linux / node (05/20)",
+                        "status": "in_progress",
+                        "conclusion": None,
+                        "runner_name": "GitHub Actions 205",
+                        "steps": [{"name": "Restore Qt cache", "status": "in_progress"}],
+                    },
+                    {
+                        "id": 201,
+                        "name": "Linux / node (11/20)",
+                        "status": "in_progress",
+                        "conclusion": None,
+                        "runner_name": "GitHub Actions 211",
+                        "steps": [],
+                    },
+                ]
+            },
+        ]
+        env = {
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "RUNNER_NAME": "GitHub Actions 211",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("shard_sync.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("shard_sync.subprocess.check_output", return_value=json.dumps(pages)),
+        ):
+            state = shard_sync.check_github_build_done("node (05/20)", "Configure and build with FASTBuild")
+        self.assertEqual(state, "running")
+
+    def test_check_failed_secondary_jobs_ignores_failed_earlier_caller_workflow(self) -> None:
+        from unittest import mock
+
+        payload = {
+            "jobs": [
+                {
+                    "id": 100,
+                    "name": "Windows x64 / node (03/20)",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "runner_name": "GitHub Actions 103",
+                },
+                {
+                    "id": 200,
+                    "name": "Linux x64 / node (01/20)",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "runner_name": "GitHub Actions 201",
+                },
+                {
+                    "id": 201,
+                    "name": "Linux x64 / node (03/20)",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "runner_name": "GitHub Actions 203",
+                },
+            ]
+        }
+        env = {
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "RUNNER_NAME": "GitHub Actions 201",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("shard_sync.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("shard_sync.subprocess.check_output", return_value=json.dumps(payload)),
+        ):
+            failure = shard_sync.check_failed_secondary_jobs(["node (03/20)"])
+        self.assertIsNone(failure)
+
 
 if __name__ == "__main__":
     unittest.main()

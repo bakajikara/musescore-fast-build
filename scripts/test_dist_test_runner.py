@@ -283,6 +283,52 @@ sys.exit(0 if idx != "1" else 0)
         fresh_claim = state.claim("node-03", [], is_local=False, cached_binaries=[])
         self.assertEqual(fresh_claim["task"]["task_id"], 0)
 
+    def test_is_primary_job_done_ignores_completed_earlier_caller_workflow(self) -> None:
+        import json
+        from unittest import mock
+
+        payload = {
+            "jobs": [
+                {
+                    "id": 100,
+                    "name": "Linux / node (05/20)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "runner_name": "GitHub Actions 105",
+                    "steps": [],
+                },
+                {
+                    "id": 200,
+                    "name": "UTest / Build / node (05/20)",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "runner_name": "GitHub Actions 205",
+                    "steps": [{"name": "Run distributed tests", "status": "in_progress"}],
+                },
+                {
+                    "id": 201,
+                    "name": "UTest / Build / node (09/20)",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "runner_name": "GitHub Actions 209",
+                    "steps": [],
+                },
+            ]
+        }
+        env = {
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "RUNNER_NAME": "GitHub Actions 209",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("dist_test_runner.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("dist_test_runner.subprocess.check_output", return_value=json.dumps(payload)),
+        ):
+            done = dtr._is_primary_job_finished("node (05/20)")
+        self.assertFalse(done)
+
 
 if __name__ == "__main__":
     unittest.main()

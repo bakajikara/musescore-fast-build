@@ -646,10 +646,43 @@ def send_cache_delta(
                 pass
 
 
-def check_failed_secondary_jobs(secondary_job_names: list[str]) -> str | None:
-    """Return an error description if any Secondary coordinator GitHub Actions job failed."""
-    if not secondary_job_names:
-        return None
+def _job_caller_prefix(job_name: str) -> str:
+    """Return the reusable-workflow caller prefix before ' / ', or empty string."""
+    if " / " in job_name:
+        return job_name.rsplit(" / ", 1)[0]
+    return ""
+
+
+def _scope_jobs_to_current_caller(
+    jobs: list[dict[str, Any]],
+    runner_name: str = "",
+) -> list[dict[str, Any]]:
+    """Restrict run jobs to the caller workflow matching this runner."""
+    if not jobs:
+        return []
+
+    target_runner = (runner_name or os.environ.get("RUNNER_NAME", "")).strip()
+    caller_prefix: str | None = None
+
+    if target_runner:
+        runner_jobs = [j for j in jobs if str(j.get("runner_name") or "") == target_runner]
+        active_runner_jobs = [j for j in runner_jobs if j.get("status") == "in_progress"]
+        candidates = active_runner_jobs if active_runner_jobs else runner_jobs
+        if candidates:
+            self_job = max(candidates, key=lambda j: int(j.get("id") or 0))
+            caller_prefix = _job_caller_prefix(str(self_job.get("name") or ""))
+
+    if caller_prefix is None:
+        active_jobs = [j for j in jobs if j.get("status") == "in_progress"]
+        pool = active_jobs if active_jobs else jobs
+        newest_job = max(pool, key=lambda j: int(j.get("id") or 0))
+        caller_prefix = _job_caller_prefix(str(newest_job.get("name") or ""))
+
+    return [j for j in jobs if _job_caller_prefix(str(j.get("name") or "")) == caller_prefix]
+
+
+def _fetch_scoped_run_jobs() -> list[dict[str, Any]] | None:
+    """Fetch all paginated jobs for this attempt scoped to the current caller workflow."""
     repo = os.environ.get("GITHUB_REPOSITORY")
     run_id = os.environ.get("GITHUB_RUN_ID")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
@@ -660,17 +693,38 @@ def check_failed_secondary_jobs(secondary_job_names: list[str]) -> str | None:
             [
                 "gh",
                 "api",
+                "--paginate",
+                "--slurp",
                 f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
             ],
             text=True,
             stderr=subprocess.DEVNULL,
         )
-        data = json.loads(out)
+        raw = json.loads(out)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
+    all_jobs: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for page in raw:
+            if isinstance(page, dict):
+                all_jobs.extend(page.get("jobs") or [])
+    elif isinstance(raw, dict):
+        all_jobs.extend(raw.get("jobs") or [])
+
+    return _scope_jobs_to_current_caller(all_jobs)
+
+
+def check_failed_secondary_jobs(secondary_job_names: list[str]) -> str | None:
+    """Return an error description if any Secondary coordinator GitHub Actions job failed."""
+    if not secondary_job_names:
+        return None
+    jobs = _fetch_scoped_run_jobs()
+    if jobs is None:
+        return None
+
     wanted = set(secondary_job_names)
-    for job in data.get("jobs") or []:
+    for job in jobs:
         name = str(job.get("name") or "")
         base_name = name.rsplit(" / ", 1)[-1]
         if name not in wanted and base_name not in wanted:
@@ -782,26 +836,10 @@ def query_primary_status(primary_ip: str, port: int, timeout_sec: float = 1.5) -
 
 def check_github_build_done(job_name: str, step_name: str) -> str:
     """Fallback GitHub API check when Primary's control port has not been seen yet."""
-    repo = os.environ.get("GITHUB_REPOSITORY")
-    run_id = os.environ.get("GITHUB_RUN_ID")
-    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
-    if not repo or not run_id or not attempt or not shutil.which("gh"):
-        return "running"
-    try:
-        out = subprocess.check_output(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-            ],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-        data = json.loads(out)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    jobs = _fetch_scoped_run_jobs()
+    if jobs is None:
         return "api_error"
 
-    jobs = data.get("jobs") or []
     if job_name == "__ALL_COORDINATORS__":
         nodes = [j for j in jobs if str(j.get("name") or "").rsplit(" / ", 1)[-1].startswith("node (")]
         for j in nodes:
@@ -837,7 +875,7 @@ def check_github_build_done(job_name: str, step_name: str) -> str:
         return "running"
 
     matched = None
-    for j in jobs:
+    for j in sorted(jobs, key=lambda item: int(item.get("id") or 0), reverse=True):
         name = str(j.get("name") or "")
         base_name = name.rsplit(" / ", 1)[-1]
         if name == job_name or base_name == job_name:
@@ -867,7 +905,7 @@ def wait_for_primary_done(
     deadline = start + timeout_sec
     seen_server = False
     consecutive_misses = 0
-    last_api_check = 0.0
+    last_api_check = start
 
     while time.monotonic() < deadline:
         if primary_ip:
