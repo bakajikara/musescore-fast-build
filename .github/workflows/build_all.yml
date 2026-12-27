@@ -1,0 +1,161 @@
+name: "Build: All"
+run-name: "${{ format('All: {0}@{1}', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main') }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to build"
+        type: string
+        default: "main"
+        required: true
+      repository:
+        description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
+        type: string
+        default: ""
+        required: false
+      windows_portable:
+        description: "Build windows_portable (PortableApps ZIP)"
+        type: boolean
+        default: true
+        required: false
+      windows_x64:
+        description: "Build windows_x64 (standalone x64 package)"
+        type: boolean
+        default: false
+        required: false
+      linux_x64:
+        description: "Build linux_x64 (AppImage)"
+        type: boolean
+        default: true
+        required: false
+      macos_arm64:
+        description: "Build macos_arm64 (Apple Silicon DMG)"
+        type: boolean
+        default: true
+        required: false
+      macos_x86_64:
+        description: "Build macos_x86_64 (Intel DMG)"
+        type: boolean
+        default: false
+        required: false
+      vtest:
+        description: "Build vtest (Visual Tests AppImage)"
+        type: boolean
+        default: false
+        required: false
+      utest:
+        description: "Build utest (Unit Tests)"
+        type: boolean
+        default: false
+        required: false
+      run_utest:
+        description: "Run distributed Unit Tests on Linux"
+        type: boolean
+        default: false
+        required: false
+      run_vtest:
+        description: "Run distributed Visual Tests on Linux (vs nightly)"
+        type: boolean
+        default: false
+        required: false
+      clean_cache:
+        description: "Skip restoring all caches"
+        type: boolean
+        default: false
+        required: false
+      skip_fbuild_cache:
+        description: "Skip restoring FASTBuild C++ object cache only"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  windows:
+    name: Windows
+    if: ${{ inputs.windows_portable || inputs.windows_x64 }}
+    uses: ./.github/workflows/build_windows.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      windows_portable: ${{ inputs.windows_portable }}
+      windows_x64: ${{ inputs.windows_x64 }}
+      nodes: "20"
+      coordinators: "8"
+      clean_cache: ${{ inputs.clean_cache }}
+      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
+
+  # macOS uses a separate 5-runner pool, so it can run concurrently with Windows/Linux.
+  macos:
+    name: macOS
+    if: ${{ inputs.macos_arm64 || inputs.macos_x86_64 }}
+    uses: ./.github/workflows/build_macos.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      macos_arm64: ${{ inputs.macos_arm64 }}
+      macos_x86_64: ${{ inputs.macos_x86_64 }}
+      nodes: "5"
+      coordinators: "3"
+      clean_cache: ${{ inputs.clean_cache }}
+      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
+
+  linux:
+    name: Linux
+    needs: windows
+    if: ${{ !cancelled() && (inputs.linux_x64 || (inputs.vtest && !inputs.run_vtest) || (inputs.utest && !inputs.run_utest)) }}
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      linux_x64: ${{ inputs.linux_x64 }}
+      vtest: ${{ inputs.vtest && !inputs.run_vtest }}
+      utest: ${{ inputs.utest && !inputs.run_utest }}
+      nodes: "20"
+      coordinators: "8"
+      clean_cache: ${{ inputs.clean_cache }}
+      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
+
+  utest:
+    name: Unit Tests
+    needs:
+      - windows
+      - linux
+    if: ${{ !cancelled() && inputs.run_utest }}
+    uses: ./.github/workflows/build_linux.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      linux_x64: false
+      vtest: false
+      utest: true
+      run_utest: true
+      nodes: "20"
+      coordinators: "8"
+      clean_cache: ${{ inputs.clean_cache }}
+      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
+      upload_build_artifacts: false
+
+  vtest:
+    name: Visual Tests
+    needs:
+      - windows
+      - linux
+      - utest
+    if: ${{ !cancelled() && inputs.run_vtest }}
+    uses: ./.github/workflows/check_vtest.yml
+    secrets: inherit
+    with:
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.ref }}
+      nodes: "20"
+      coordinators: "8"
+      clean_cache: ${{ inputs.clean_cache }}

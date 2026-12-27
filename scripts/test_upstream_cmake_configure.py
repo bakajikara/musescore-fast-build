@@ -214,6 +214,33 @@ exit 88
             self.assertIn("POST_NINJA_OK", res.stdout)
             self.assertTrue(os.path.isfile(marker))
 
+    def test_build_upstream_macos_cmd_and_arch_override(self) -> None:
+        arm_cmd, arm_dir, arm_arch = ucc.build_upstream_macos_cmd("macos_arm64", "261227130")
+        self.assertEqual(arm_dir, "build.release")
+        self.assertEqual(arm_arch, "arm64")
+        self.assertEqual(arm_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130"])
+
+        x64_cmd, x64_dir, x64_arch = ucc.build_upstream_macos_cmd("macos_x86_64", "261227130")
+        self.assertEqual(x64_dir, "build.release")
+        self.assertEqual(x64_arch, "x86_64")
+        self.assertEqual(x64_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130"])
+
+        got = ucc.rewrite_cmake_args(
+            [
+                "..",
+                "-GNinja",
+                "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
+                "-DMUE_BUILD_MACOS_INTEGRATION=ON",
+            ],
+            cache_path="/tmp/fbuild-macos",
+            osx_arch="arm64",
+            extra_cmake_args=["-DMUE_BUILD_MACOS_INTEGRATION=OFF"],
+        )
+        self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", got)
+        self.assertNotIn("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64", got)
+        self.assertIn("-DMUE_BUILD_MACOS_INTEGRATION=OFF", got)
+        self.assertNotIn("-DMUE_BUILD_MACOS_INTEGRATION=ON", got)
+
 
 if __name__ == "__main__":
     unittest.main()

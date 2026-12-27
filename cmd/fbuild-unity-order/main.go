@@ -512,7 +512,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       if err != nil {
         return rewriteResult{}, fmt.Errorf("Compiler(%s) at line %d: %w", compName, i+1, err)
       }
-      if len(opts.msvcExtraFiles) > 0 && (compName == "Compiler_C" || compName == "Compiler_CXX") {
+      if len(opts.msvcExtraFiles) > 0 && (compName == "Compiler_C" || compName == "Compiler_CXX" || compName == "Compiler_OBJC" || compName == "Compiler_OBJCXX") {
         rewritten, err := rewriteCompilerExtraFiles(afterPass2[i:blockEnd+1], opts.msvcExtraFiles)
         if err != nil {
           return rewriteResult{}, fmt.Errorf("Compiler(%s): %w", compName, err)

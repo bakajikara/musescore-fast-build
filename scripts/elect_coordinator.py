@@ -35,6 +35,17 @@ def detect_cpu_model() -> str:
                     return value.strip()
         except OSError:
             pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if out:
+                return out
+        except (OSError, subprocess.SubprocessError):
+            pass
     elif os.path.isfile("/proc/cpuinfo"):
         try:
             with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
@@ -128,6 +139,10 @@ def run_cpu_benchmark(duration_sec: float = 0.25, workers: int | None = None) ->
 
 def detect_network_zone(relay: str = "") -> str:
     """Detect cloud provider and region/relay locality for minimizing cross-cloud DERP hops."""
+    clean_relay = relay.strip().lower()
+    if sys.platform == "darwin":
+        return f"macos:{clean_relay}" if clean_relay else "macos"
+
     cloud = "unknown"
     region = ""
 
@@ -178,7 +193,6 @@ def detect_network_zone(relay: str = "") -> str:
                 cloud = "azure"
                 break
 
-    clean_relay = relay.strip().lower()
     if cloud != "unknown" and region:
         return f"{cloud}:{region}"
     if cloud != "unknown" and clean_relay:
@@ -380,6 +394,14 @@ def get_tailscale_exe() -> str:
     found = shutil.which("tailscale")
     if found:
         return found
+    if sys.platform == "darwin":
+        for cand in (
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ):
+            if os.path.isfile(cand):
+                return cand
     return r"C:\Program Files\Tailscale\tailscale.exe"
 
 

@@ -24,6 +24,7 @@ FASTBUILD_OVERRIDE_KEYS = {
 }
 
 LINUX_TARGETS = {"linux_x64", "vtest", "utest"}
+MACOS_TARGETS = {"macos_arm64": "arm64", "macos_x86_64": "x86_64"}
 
 LINKER_FLAG_VARS = (
     "CMAKE_EXE_LINKER_FLAGS",
@@ -85,11 +86,14 @@ def rewrite_cmake_args(
     cache_path: str,
     linker_path: str = "",
     linker_flags: str = "",
+    osx_arch: str = "",
+    extra_cmake_args: list[str] | None = None,
 ) -> list[str]:
     """Rewrite upstream Ninja CMake args to FASTBuild and apply FASTBuild overrides."""
     rewritten: list[str] = []
     replaced_generator = False
     existing_linker_flags: dict[str, list[str]] = {k: [] for k in LINKER_FLAG_VARS}
+    extra_override_keys = {k for a in (extra_cmake_args or []) if (k := _extract_define_key(a))}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -108,6 +112,12 @@ def rewrite_cmake_args(
         if key in FASTBUILD_OVERRIDE_KEYS:
             i += 1
             continue
+        if osx_arch and key == "CMAKE_OSX_ARCHITECTURES":
+            i += 1
+            continue
+        if key and key in extra_override_keys:
+            i += 1
+            continue
         if (linker_path and key == "CMAKE_EXE_LINKER_FLAGS") or (linker_flags and key in existing_linker_flags):
             normalized = _normalize_define_arg(arg)
             val = normalized.split("=", 1)[1].strip()
@@ -123,7 +133,7 @@ def rewrite_cmake_args(
         rewritten.extend(["-G", "FASTBuild"])
 
     # Keep CMAKE_UNITY_BUILD=OFF so FASTBuild enables per-target UNITY_BUILD while skipping third-party targets,
-    # and disable PCH because GCC/MSVC precompiled headers reduce FASTBuild cacheability and distribution.
+    # and disable PCH because GCC/Clang/MSVC precompiled headers reduce FASTBuild cacheability and distribution.
     rewritten.extend(
         [
             "-DCMAKE_UNITY_BUILD=OFF",
@@ -134,6 +144,10 @@ def rewrite_cmake_args(
             "-DCMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC=ON",
         ]
     )
+    if osx_arch:
+        rewritten.append(f"-DCMAKE_OSX_ARCHITECTURES={osx_arch}")
+    if extra_cmake_args:
+        rewritten.extend(extra_cmake_args)
     if linker_path:
         rewritten.append(f"-DCMAKE_LINKER={linker_path}")
         # Prevent lld-link from synthesizing an asm.v1 trustInfo that corrupts merged manifests (ms_asmv1:level).
@@ -168,6 +182,8 @@ def _write_bash_env(
     revision: str,
     target_ref: str,
     linker_flags: str = "",
+    osx_arch: str = "",
+    extra_cmake_args: list[str] | None = None,
     exit_on_ninja: bool = False,
 ) -> None:
     """Write a BASH_ENV hook that shims cmake, ninja, and git for upstream build scripts."""
@@ -178,8 +194,12 @@ def _write_bash_env(
     cache_q = shlex.quote(cache_path)
     linker_q = shlex.quote(linker_path)
     linker_flags_q = shlex.quote(linker_flags)
+    osx_arch_q = shlex.quote(osx_arch)
     revision_q = shlex.quote(revision)
     ref_q = shlex.quote(target_ref)
+    extra_cmake_lines = ""
+    for extra_arg in extra_cmake_args or []:
+        extra_cmake_lines += f"    --extra-cmake-arg={shlex.quote(extra_arg)} \\\n"
 
     ninja_action = "exit 0" if exit_on_ninja else "return 0"
     bash_shim = ""
@@ -207,7 +227,8 @@ bash() {
     --cache-path {cache_q} \\
     --linker {linker_q} \\
     --linker-flags={linker_flags_q} \\
-    -- "$@"
+    --osx-arch={osx_arch_q} \\
+{extra_cmake_lines}    -- "$@"
 }}
 
 ninja() {{
@@ -305,6 +326,8 @@ def cmd_shim_cmake(args: argparse.Namespace, forwarded: list[str]) -> int:
         cache_path=args.cache_path,
         linker_path=args.linker,
         linker_flags=args.linker_flags,
+        osx_arch=args.osx_arch,
+        extra_cmake_args=args.extra_cmake_arg,
     )
     print(f"FASTBuild configure (inherited from upstream): {' '.join(rewritten)}", flush=True)
     res = subprocess.run([args.real_cmake, *rewritten])
@@ -344,6 +367,17 @@ def build_upstream_linux_cmd(target: str, build_number: str) -> tuple[list[str],
     raise ValueError(f"Unsupported Linux target: {target}")
 
 
+def build_upstream_macos_cmd(target: str, build_number: str) -> tuple[list[str], str, str]:
+    """Build the upstream macOS CI script command line, build dir, and single-arch override."""
+    if target not in MACOS_TARGETS:
+        raise ValueError(f"Unsupported macOS target: {target}")
+    return (
+        ["bash", "./buildscripts/ci/macos/build.sh", "-n", build_number],
+        "build.release",
+        MACOS_TARGETS[target],
+    )
+
+
 def cmd_configure(args: argparse.Namespace) -> int:
     """Run upstream build script under a BASH_ENV FASTBuild configure shim."""
     repo_dir = os.path.abspath(args.repo_dir)
@@ -353,8 +387,14 @@ def cmd_configure(args: argparse.Namespace) -> int:
         return 1
 
     is_linux_target = args.target in LINUX_TARGETS
+    is_macos_target = args.target in MACOS_TARGETS
+    osx_arch = args.osx_arch
     if is_linux_target:
         cmd, expected_build_dir = build_upstream_linux_cmd(args.target, args.build_number)
+    elif is_macos_target:
+        cmd, expected_build_dir, default_arch = build_upstream_macos_cmd(args.target, args.build_number)
+        if not osx_arch:
+            osx_arch = default_arch
     else:
         build_bat = os.path.join(repo_dir, "buildscripts", "ci", "windows", "build.bat")
         if not os.path.isfile(build_bat):
@@ -381,9 +421,11 @@ def cmd_configure(args: argparse.Namespace) -> int:
             cache_path=args.cache_path,
             linker_path=args.linker,
             linker_flags=args.linker_flags,
+            osx_arch=osx_arch,
+            extra_cmake_args=args.extra_cmake_arg,
             revision=args.revision,
             target_ref=args.target_ref,
-            exit_on_ninja=is_linux_target,
+            exit_on_ninja=is_linux_target or is_macos_target,
         )
 
         env = os.environ.copy()
@@ -422,7 +464,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument(
         "--target",
         default="windows_portable",
-        choices=["windows_portable", "windows_x64", "linux_x64", "vtest", "utest"],
+        choices=["windows_portable", "windows_x64", "linux_x64", "vtest", "utest", "macos_arm64", "macos_x86_64"],
     )
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--real-cmake", default="")
@@ -433,6 +475,8 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--cache-path", default="D:/a/.fbuild-cache")
     parser.add_argument("--linker", default="")
     parser.add_argument("--linker-flags", default="")
+    parser.add_argument("--osx-arch", default="")
+    parser.add_argument("--extra-cmake-arg", action="append", default=[])
     return parser.parse_args(own_argv), forwarded
 
 

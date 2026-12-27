@@ -67,6 +67,53 @@ on:
         type: boolean
         default: false
         required: false
+  workflow_call:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to test"
+        type: string
+        default: "main"
+        required: false
+      repository:
+        description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
+        type: string
+        default: ""
+        required: false
+      reference_ref:
+        description: "Reference ref to compare against (blank = nightly release PNG pack)"
+        type: string
+        default: ""
+        required: false
+      reference_repository:
+        description: "Reference repository (blank = musescore/MuseScore if reference_ref set)"
+        type: string
+        default: ""
+        required: false
+      nodes:
+        description: "Total Linux runners"
+        type: string
+        default: "20"
+        required: false
+      coordinators:
+        description: "Number of sharded FASTBuild & vtest coordinators (K)"
+        type: string
+        default: "8"
+        required: false
+      base_ref:
+        description: "Fallback cache base branch"
+        type: string
+        default: ""
+        required: false
+      qt_version:
+        description: "Override Qt version"
+        type: string
+        default: ""
+        required: false
+      clean_cache:
+        description: "Skip restoring all caches"
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: write

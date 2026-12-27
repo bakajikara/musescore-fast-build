@@ -1,0 +1,1649 @@
+name: "Build: macOS"
+run-name: "${{ format('macOS: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.macos_arm64 && inputs.macos_x86_64 && 'arm64+x86_64') || (inputs.macos_x86_64 && 'x86_64') || 'arm64', inputs.nodes || '5', inputs.coordinators || '3', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to build"
+        type: string
+        default: "main"
+        required: true
+      repository:
+        description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
+        type: string
+        default: ""
+        required: false
+      macos_arm64:
+        description: "Build macos_arm64 (Apple Silicon DMG)"
+        type: boolean
+        default: true
+        required: false
+      macos_x86_64:
+        description: "Build macos_x86_64 (Intel DMG)"
+        type: boolean
+        default: false
+        required: false
+      nodes:
+        description: "Total macOS runners (GitHub Free concurrent macOS limit is 5)"
+        type: choice
+        default: "5"
+        options:
+          - "5"
+          - "4"
+          - "3"
+          - "2"
+          - "1"
+      coordinators:
+        description: "Parallel FASTBuild coordinator shards (K)"
+        type: choice
+        default: "3"
+        options:
+          - "5"
+          - "4"
+          - "3"
+          - "2"
+          - "1"
+      clean_cache:
+        description: "Ignore all caches (Qt, FASTBuild, meta)"
+        type: boolean
+        default: false
+        required: false
+      skip_fbuild_cache:
+        description: "Skip FASTBuild object cache only (keep Qt/meta cache)"
+        type: boolean
+        default: false
+        required: false
+
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: "main"
+        required: false
+      repository:
+        type: string
+        default: ""
+        required: false
+      macos_arm64:
+        type: boolean
+        default: true
+        required: false
+      macos_x86_64:
+        type: boolean
+        default: false
+        required: false
+      nodes:
+        type: string
+        default: "5"
+        required: false
+      coordinators:
+        type: string
+        default: "3"
+        required: false
+      clean_cache:
+        type: boolean
+        default: false
+        required: false
+      skip_fbuild_cache:
+        type: boolean
+        default: false
+        required: false
+      skip_if_unchanged:
+        type: boolean
+        default: false
+        required: false
+      publish_release:
+        type: boolean
+        default: false
+        required: false
+      release_tag:
+        type: string
+        default: "nightly"
+        required: false
+      upload_build_artifacts:
+        type: boolean
+        default: true
+        required: false
+      build_number:
+        type: string
+        default: ""
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-macos-${{ inputs.repository || github.repository_owner }}-${{ inputs.ref || 'main' }}-${{ inputs.macos_arm64 }}-${{ inputs.macos_x86_64 }}
+  cancel-in-progress: false
+
+env:
+  FASTBUILD_VERSION: "1.21"
+  CMAKE_FALLBACK_VERSION: "4.5.2"
+  FASTBUILD_PORT: "31264"
+  CONTROL_PORT: "31265"
+  ELECTION_PORT: "31266"
+
+jobs:
+  prepare:
+    name: Resolve build metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      is_warmup: ${{ steps.meta.outputs.is_warmup }}
+      is_base_branch: ${{ steps.meta.outputs.is_base_branch }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      build_macos_arm64: ${{ steps.meta.outputs.build_macos_arm64 }}
+      build_macos_x86_64: ${{ steps.meta.outputs.build_macos_x86_64 }}
+      primary_target: ${{ steps.meta.outputs.primary_target }}
+      extra_targets_csv: ${{ steps.meta.outputs.extra_targets_csv }}
+      targets_csv: ${{ steps.meta.outputs.targets_csv }}
+      upload_build_artifacts: ${{ steps.meta.outputs.upload_build_artifacts }}
+      repository: ${{ steps.meta.outputs.repository }}
+      ref: ${{ steps.meta.outputs.ref }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      submodules: ${{ steps.meta.outputs.submodules }}
+      branch_slug: ${{ steps.meta.outputs.branch_slug }}
+      base_ref: ${{ steps.meta.outputs.base_ref }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      qt_version: ${{ steps.meta.outputs.qt_version }}
+      qt_modules: ${{ steps.meta.outputs.qt_modules }}
+      qt_modules_hash: ${{ steps.meta.outputs.qt_modules_hash }}
+      dist_enabled: ${{ steps.meta.outputs.dist_enabled }}
+      total_nodes: ${{ steps.meta.outputs.total_nodes }}
+      coordinator_count: ${{ steps.meta.outputs.coordinator_count }}
+      worker_count: ${{ steps.meta.outputs.worker_count }}
+      node_matrix: ${{ steps.meta.outputs.node_matrix }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts/rolling_release.py
+
+      - name: Resolve target ref, Qt version, and cluster plan
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REPO: ${{ inputs.repository }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_ARM64: ${{ inputs.macos_arm64 }}
+          INPUT_X64: ${{ inputs.macos_x86_64 }}
+          INPUT_NODES: ${{ inputs.nodes }}
+          INPUT_COORDS: ${{ inputs.coordinators }}
+          INPUT_SKIP_IF_UNCHANGED: ${{ inputs.skip_if_unchanged }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_UPLOAD_BUILD_ARTIFACTS: ${{ inputs.upload_build_artifacts }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_CLEAN_CACHE: ${{ inputs.clean_cache }}
+          HAS_TAILSCALE: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+        run: |
+          set -euo pipefail
+
+          TARGET_REPO="${INPUT_REPO:-${GITHUB_REPOSITORY_OWNER}/MuseScore}"
+          TARGET_REF="${INPUT_REF:-main}"
+          BUILD_ARM64="${INPUT_ARM64:-true}"
+          BUILD_X64="${INPUT_X64:-false}"
+          if [ "$BUILD_ARM64" != "true" ] && [ "$BUILD_X64" != "true" ]; then
+            BUILD_ARM64="true"
+          fi
+
+          PUBLISH_RELEASE="${INPUT_PUBLISH_RELEASE:-false}"
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-nightly}"
+          UPLOAD_BUILD_ARTIFACTS="${INPUT_UPLOAD_BUILD_ARTIFACTS:-true}"
+          IS_WARMUP="${INPUT_SKIP_IF_UNCHANGED:-false}"
+
+          REQUESTED_NODES="${INPUT_NODES:-5}"
+          REQUESTED_COORDS="${INPUT_COORDS:-3}"
+
+          TARGETS=()
+          if [ "$BUILD_ARM64" = "true" ]; then TARGETS+=(macos_arm64); fi
+          if [ "$BUILD_X64" = "true" ]; then TARGETS+=(macos_x86_64); fi
+          PRIMARY_TARGET="${TARGETS[0]}"
+          EXTRA_TARGETS=("${TARGETS[@]:1}")
+          TARGETS_CSV=$(IFS=,; echo "${TARGETS[*]}")
+          EXTRA_TARGETS_CSV=$(IFS=,; echo "${EXTRA_TARGETS[*]}")
+
+          COMMIT_SHA=$(gh api "repos/${TARGET_REPO}/commits/${TARGET_REF}" --jq '.sha')
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          BASE_REF=$(gh api "repos/${TARGET_REPO}" --jq '.default_branch')
+
+          BRANCH_SLUG=$(printf '%s' "$TARGET_REF" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//' | cut -c1-48)
+          if [ -z "$BRANCH_SLUG" ]; then BRANCH_SLUG="ref"; fi
+          IS_BASE_BRANCH="false"
+          if [ "$BRANCH_SLUG" = "$BASE_REF" ]; then IS_BASE_BRANCH="true"; fi
+
+          if [ -n "${INPUT_BUILD_NUMBER:-}" ]; then
+            BUILD_NUMBER="$INPUT_BUILD_NUMBER"
+          else
+            BUILD_NUMBER="$(date -u +%y%m%d%H%M | cut -c1-9)"
+          fi
+
+          # Auto-detect Qt version and modules from upstream build_macos.yml.
+          UPSTREAM_WF=$(gh api "repos/${TARGET_REPO}/contents/.github/workflows/build_macos.yml?ref=${COMMIT_SHA}" --jq '.content' | base64 -d || true)
+          QT_VERSION=$(printf '%s\n' "$UPSTREAM_WF" | awk '
+            /jurplel\/install-qt-action/ { in_qt=1; next }
+            in_qt && /version:/ { gsub(/.*version:[[:space:]]*/, ""); gsub(/[\x27"[:space:]]/, ""); print; exit }
+          ')
+          QT_MODULES=$(printf '%s\n' "$UPSTREAM_WF" | awk '
+            /jurplel\/install-qt-action/ { in_qt=1; next }
+            in_qt && /modules:/ { gsub(/.*modules:[[:space:]]*/, ""); gsub(/[\x27"]/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }
+          ')
+          QT_VERSION="${QT_VERSION:-6.11.2}"
+          QT_MODULES="${QT_MODULES:-qt5compat qtnetworkauth qtshadertools qtwebsockets}"
+          QT_MODULES_HASH=$(printf '%s' "$QT_MODULES" | sha256sum | cut -c1-12)
+
+          # Discover git submodules (excluding dev-docs).
+          GITMODULES=$(gh api "repos/${TARGET_REPO}/contents/.gitmodules?ref=${COMMIT_SHA}" --jq '.content' | base64 -d 2>/dev/null || true)
+          SUBMODULES_JSON=$(python3 - "$TARGET_REPO" "$COMMIT_SHA" <<'PY' <<< "$GITMODULES"
+          import json
+          import re
+          import subprocess
+          import sys
+
+          target_repo, commit_sha = sys.argv[1], sys.argv[2]
+          text = sys.stdin.read()
+          subs = []
+          cur = {}
+          for raw in text.splitlines():
+              line = raw.strip()
+              if line.startswith("[submodule "):
+                  if cur:
+                      subs.append(cur)
+                  cur = {}
+              elif "=" in line:
+                  k, v = line.split("=", 1)
+                  cur[k.strip()] = v.strip()
+          if cur:
+              subs.append(cur)
+
+          out = []
+          for sub in subs:
+              path = sub.get("path", "")
+              url = sub.get("url", "")
+              if not path or "dev-docs" in path:
+                  continue
+              m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+              if not m:
+                  continue
+              sub_repo = m.group(1)
+              sha = subprocess.check_output(
+                  ["gh", "api", f"repos/{target_repo}/contents/{path}?ref={commit_sha}", "--jq", ".sha"],
+                  text=True,
+              ).strip()
+              if sha:
+                  out.append({"path": path, "repo": sub_repo, "sha": sha})
+          print(json.dumps(out))
+          PY
+          )
+
+          SHOULD_BUILD="true"
+          if [ "$IS_WARMUP" = "true" ] && [ "$INPUT_CLEAN_CACHE" != "true" ]; then
+            CACHE_FRESH="true"
+            if [ "$BUILD_ARM64" = "true" ]; then
+              EXISTING_ARM=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?key=fbuild-macos-qt${QT_VERSION}-arm64-${BRANCH_SLUG}-${SHORT_SHA}" --jq '.actions_caches[0].key // ""' || true)
+              if [ -z "$EXISTING_ARM" ]; then CACHE_FRESH="false"; fi
+            fi
+            if [ "$BUILD_X64" = "true" ]; then
+              EXISTING_X64=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?key=fbuild-macos-qt${QT_VERSION}-x86_64-${BRANCH_SLUG}-${SHORT_SHA}" --jq '.actions_caches[0].key // ""' || true)
+              if [ -z "$EXISTING_X64" ]; then CACHE_FRESH="false"; fi
+            fi
+
+            RELEASE_FRESH="true"
+            if [ "$PUBLISH_RELEASE" = "true" ]; then
+              if ! python3 ./scripts/rolling_release.py \
+                --mode check \
+                --repo "$GITHUB_REPOSITORY" \
+                --tag "$RELEASE_TAG" \
+                --sha "$COMMIT_SHA" \
+                --targets "$TARGETS_CSV"; then
+                RELEASE_FRESH="false"
+              fi
+            fi
+
+            if [ "$CACHE_FRESH" = "true" ] && [ "$RELEASE_FRESH" = "true" ]; then
+              SHOULD_BUILD="false"
+              echo "Skipping macOS warmup: caches and release '${RELEASE_TAG}' already match ${SHORT_SHA} for ${TARGETS_CSV}."
+            fi
+          fi
+
+          if [ "$HAS_TAILSCALE" = "true" ] && [ "$REQUESTED_NODES" -gt 1 ]; then
+            DIST_ENABLED="true"
+            TOTAL_NODES="$REQUESTED_NODES"
+            COORDINATOR_COUNT="$REQUESTED_COORDS"
+            if [ "$COORDINATOR_COUNT" -lt 1 ]; then COORDINATOR_COUNT="1"; fi
+            if [ "$COORDINATOR_COUNT" -gt "$TOTAL_NODES" ]; then COORDINATOR_COUNT="$TOTAL_NODES"; fi
+            WORKER_COUNT=$((TOTAL_NODES - COORDINATOR_COUNT))
+            NODE_WIDTH=${#TOTAL_NODES}
+            NODE_MATRIX=$(jq -cn --argjson n "$TOTAL_NODES" --argjson w "$NODE_WIDTH" '
+              [range(1; $n + 1) | tostring | if length < $w then ("0" * ($w - length)) + . else . end]
+            ')
+          else
+            DIST_ENABLED="false"
+            TOTAL_NODES="1"
+            COORDINATOR_COUNT="1"
+            WORKER_COUNT="0"
+            NODE_MATRIX='["1"]'
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "is_warmup=${IS_WARMUP}"
+            echo "is_base_branch=${IS_BASE_BRANCH}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "build_macos_arm64=${BUILD_ARM64}"
+            echo "build_macos_x86_64=${BUILD_X64}"
+            echo "primary_target=${PRIMARY_TARGET}"
+            echo "extra_targets_csv=${EXTRA_TARGETS_CSV}"
+            echo "targets_csv=${TARGETS_CSV}"
+            echo "upload_build_artifacts=${UPLOAD_BUILD_ARTIFACTS}"
+            echo "repository=${TARGET_REPO}"
+            echo "ref=${TARGET_REF}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "submodules=${SUBMODULES_JSON}"
+            echo "branch_slug=${BRANCH_SLUG}"
+            echo "base_ref=${BASE_REF}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "qt_version=${QT_VERSION}"
+            echo "qt_modules=${QT_MODULES}"
+            echo "qt_modules_hash=${QT_MODULES_HASH}"
+            echo "dist_enabled=${DIST_ENABLED}"
+            echo "total_nodes=${TOTAL_NODES}"
+            echo "coordinator_count=${COORDINATOR_COUNT}"
+            echo "worker_count=${WORKER_COUNT}"
+            echo "node_matrix=${NODE_MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "macOS plan: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}), targets=${TARGETS_CSV}, Qt=${QT_VERSION}, nodes=${TOTAL_NODES}/K=${COORDINATOR_COUNT}, should_build=${SHOULD_BUILD}"
+
+  build:
+    name: node (${{ matrix.node }}/${{ needs.prepare.outputs.total_nodes }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJson(needs.prepare.outputs.node_matrix) }}
+    env:
+      QT_BASE_DIR: ${{ runner.temp }}/_qt
+      FBUILD_CACHE_ARM64_DIR: ${{ runner.temp }}/_fbuild-cache-arm64
+      FBUILD_DELTA_ARM64_DIR: ${{ runner.temp }}/_fbuild-delta-arm64
+      FBUILD_CACHE_X64_DIR: ${{ runner.temp }}/_fbuild-cache-x86_64
+      FBUILD_DELTA_X64_DIR: ${{ runner.temp }}/_fbuild-delta-x86_64
+      META_CACHE_DIR: ${{ runner.temp }}/_meta-cache
+      TOOLS_CACHE_DIR: ${{ runner.temp }}/_meta-cache/tools
+      QMLCACHE_DIR: ${{ runner.temp }}/_meta-cache/qmlcache
+      AUTOGEN_CACHE_DIR: ${{ runner.temp }}/_meta-cache/autogen
+      LRELEASE_CACHE_DIR: ${{ runner.temp }}/_meta-cache/lrelease
+      CMAKE_SKELETON_DIR: ${{ runner.temp }}/_meta-cache/cmake-skeleton
+      FASTBUILD_TEMP_PATH: ${{ runner.temp }}/_fbuild-tmp
+    steps:
+      - name: Connect to Tailscale
+        if: needs.prepare.outputs.dist_enabled == 'true'
+        uses: tailscale/github-action@v4
+        env:
+          GOWORK: "off"
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: fbn-mac-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
+
+      - name: Elect Coordinators and assign workers
+        id: elect
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          NODE_INDEX: ${{ matrix.node }}
+          TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
+          COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
+          COORDINATOR_STRATEGY: fastest
+          NODE_PREFIX: fbn-mac-${{ github.run_id }}-${{ github.run_attempt }}-
+          ELECTION_PORT: ${{ env.ELECTION_PORT }}
+          BENCHMARK_SECONDS: "0.25"
+        run: |
+          set -euo pipefail
+
+          # Fetch CI repo tarball directly (much faster than actions/checkout on macOS).
+          CI_FETCHED="false"
+          for attempt in 1 2 3; do
+            rm -rf _ci
+            mkdir -p _ci
+            if curl -fsSL --connect-timeout 15 --speed-time 15 --speed-limit 51200 --max-time 60 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" \
+              | tar -xzf - --strip-components=1 -C _ci; then
+              CI_FETCHED="true"
+              break
+            fi
+            sleep 2
+          done
+          if [ "$CI_FETCHED" != "true" ]; then
+            echo "::error::Failed to fetch CI repository tarball"
+            exit 1
+          fi
+
+          cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
+
+          if [ "$DIST_ENABLED" != "true" ]; then
+            {
+              echo "role=coordinator"
+              echo "is_primary=true"
+              echo "shard_index=1"
+              echo "shard_count=1"
+              echo "shard_weights=1.00"
+              echo "strategy=fastest"
+              echo "leader_node=1"
+              echo "leader_job_name=node (1/1)"
+              echo "primary_node=1"
+              echo "primary_ip="
+              echo "primary_job_name=node (1/1)"
+              echo "assigned_coord_job_name=node (1/1)"
+              echo "assigned_worker_hosts="
+              echo "other_secondary_ips="
+              echo "secondary_job_names="
+              echo "self_score=0"
+              echo "leader_score=0"
+            } >> "$GITHUB_OUTPUT"
+            echo "Single-node mode: assigned primary coordinator role directly."
+            exit 0
+          fi
+
+          cp ./_ci/scripts/elect_coordinator.py "${RUNNER_TEMP}/elect_coordinator.py"
+          python3 "${RUNNER_TEMP}/elect_coordinator.py"
+
+      # -----------------------------------------------------------------------
+      # Worker path (runs on the N-K non-coordinator nodes)
+      # -----------------------------------------------------------------------
+      - name: Run FBuildWorker until coordinator completes
+        if: steps.elect.outputs.role == 'worker'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
+          BUILD_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
+          BUILD_STEP_NAME: Configure and build with FASTBuild
+        run: |
+          set -euo pipefail
+
+          FBUILD_DIR="${RUNNER_TEMP}/fastbuild"
+          LOG_FILE="${RUNNER_TEMP}/fbuildworker.log"
+          mkdir -p "$FBUILD_DIR" "$FASTBUILD_TEMP_PATH"
+
+          curl -fsSL --connect-timeout 15 --speed-time 10 --speed-limit 51200 --max-time 60 \
+            --retry 3 --retry-delay 2 \
+            -o "${RUNNER_TEMP}/fastbuild.zip" \
+            "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-OSX-x64+ARM-v${FASTBUILD_VERSION}.zip"
+          unzip -oq "${RUNNER_TEMP}/fastbuild.zip" -d "$FBUILD_DIR"
+
+          FBUILD_WORKER_EXE=$(find "$FBUILD_DIR" -iname "fbuildworker" -type f | head -n 1)
+          if [ -z "$FBUILD_WORKER_EXE" ]; then
+            echo "::error::fbuildworker not found in extracted archive"
+            exit 1
+          fi
+          chmod +x "$FBUILD_WORKER_EXE"
+
+          NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          echo "Starting macOS fbuildworker (${NCPU} cores) on port ${FASTBUILD_PORT}..."
+          "$FBUILD_WORKER_EXE" -console -cpus="${NCPU}" -minfreememory=128 >"$LOG_FILE" 2>&1 &
+          WORKER_PID=$!
+
+          python3 "${RUNNER_TEMP}/shard_sync.py" \
+            --mode wait-done \
+            --primary-ip "$PRIMARY_IP" \
+            --port "$CONTROL_PORT" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --build-job-name "$BUILD_JOB_NAME" \
+            --build-step-name "$BUILD_STEP_NAME" \
+            --timeout 4800
+
+          kill "$WORKER_PID" 2>/dev/null || true
+          wait "$WORKER_PID" 2>/dev/null || true
+          echo "=== fbuildworker log (last 40 lines) ==="
+          tail -n 40 "$LOG_FILE" || true
+
+      # -----------------------------------------------------------------------
+      # Coordinator path (Primary + K-1 Secondary coordinators)
+      # -----------------------------------------------------------------------
+      - name: Restore Qt cache
+        id: restore-qt
+        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.QT_BASE_DIR }}
+          key: qt-macos-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
+
+      - name: Install Qt on cache miss
+        if: steps.elect.outputs.role == 'coordinator' && steps.restore-qt.outputs.cache-hit != 'true'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ needs.prepare.outputs.qt_version }}
+          host: "mac"
+          target: "desktop"
+          arch: "clang_64"
+          modules: ${{ needs.prepare.outputs.qt_modules }}
+          dir: ${{ env.QT_BASE_DIR }}
+          cache: false
+
+      - name: Save clean Qt cache on miss
+        if: steps.elect.outputs.is_primary == 'true' && steps.restore-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.QT_BASE_DIR }}
+          key: qt-macos-${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.qt_modules_hash }}
+
+      - name: Restore FASTBuild arm64 cache
+        id: restore-fbuild-arm64
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_arm64 == 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.FBUILD_CACHE_ARM64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-${{ needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-${{ needs.prepare.outputs.base_ref }}-
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-
+
+      - name: Restore FASTBuild arm64 branch delta cache
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_arm64 == 'true' && needs.prepare.outputs.is_base_branch != 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.FBUILD_DELTA_ARM64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-delta-${{ needs.prepare.outputs.branch_slug }}-
+
+      - name: Restore FASTBuild x86_64 cache
+        id: restore-fbuild-x64
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_x86_64 == 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.FBUILD_CACHE_X64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-${{ needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-${{ needs.prepare.outputs.base_ref }}-
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-
+
+      - name: Restore FASTBuild x86_64 branch delta cache
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_x86_64 == 'true' && needs.prepare.outputs.is_base_branch != 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.FBUILD_DELTA_X64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-delta-${{ needs.prepare.outputs.branch_slug }}-
+
+      - name: Restore meta cache (qmlcache, autogen, tools)
+        id: restore-meta
+        if: steps.elect.outputs.role == 'coordinator' && inputs.clean_cache != true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.META_CACHE_DIR }}
+          key: meta-macos-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          restore-keys: |
+            meta-macos-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-
+            meta-macos-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.base_ref }}-
+            meta-macos-qt${{ needs.prepare.outputs.qt_version }}-
+
+      - name: Prepare workspace and tools
+        if: steps.elect.outputs.role == 'coordinator'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ needs.prepare.outputs.repository }}
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          SUBMODULES_JSON: ${{ needs.prepare.outputs.submodules }}
+          IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
+          BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          PRIMARY_TARGET: ${{ needs.prepare.outputs.primary_target }}
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
+          DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
+          ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
+          OTHER_SECONDARY_IPS: ${{ steps.elect.outputs.other_secondary_ips }}
+          SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
+          NODE_PREFIX: fbn-mac-${{ github.run_id }}-${{ github.run_attempt }}-
+          SELF_HOSTNAME: fbn-mac-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
+          LUPDATE_ARGS: ""
+          POSTPROCESS_ARGS: "--warn-only --generate-placeholder-translations"
+          POSTPROCESS_LAUNCHER: "python3 -X utf8"
+        run: |
+          set -euo pipefail
+
+          sha256_hash() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$@"
+            else
+              shasum -a 256 "$@"
+            fi
+          }
+
+          mkdir -p \
+            "$TOOLS_CACHE_DIR/bin" \
+            "$TOOLS_CACHE_DIR/fastbuild" \
+            "$TOOLS_CACHE_DIR/cmake" \
+            "$FBUILD_CACHE_ARM64_DIR" \
+            "$FBUILD_CACHE_X64_DIR" \
+            "$QMLCACHE_DIR" \
+            "$AUTOGEN_CACHE_DIR" \
+            "$LRELEASE_CACHE_DIR" \
+            "$CMAKE_SKELETON_DIR" \
+            "$FASTBUILD_TEMP_PATH"
+
+          cp ./_ci/scripts/cmake_skeleton_cache.py "${RUNNER_TEMP}/cmake_skeleton_cache.py"
+          cp ./_ci/scripts/upstream_cmake_configure.py "${RUNNER_TEMP}/upstream_cmake_configure.py"
+          cp ./_ci/scripts/fbuild_delta_cache.py "${RUNNER_TEMP}/fbuild_delta_cache.py"
+          cp ./_ci/scripts/rolling_release.py "${RUNNER_TEMP}/rolling_release.py"
+
+          if [ "$IS_BASE_BRANCH" != "true" ]; then
+            if [ "$BUILD_ARM64" = "true" ]; then
+              if [ "$IS_PRIMARY" = "true" ]; then
+                python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                  --mode snapshot-base \
+                  --cache-dir "$FBUILD_CACHE_ARM64_DIR" \
+                  --snapshot "${RUNNER_TEMP}/fbuild-base-arm64-files.json"
+              fi
+              python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                --mode overlay \
+                --delta-dir "$FBUILD_DELTA_ARM64_DIR" \
+                --cache-dir "$FBUILD_CACHE_ARM64_DIR"
+            fi
+            if [ "$BUILD_X64" = "true" ]; then
+              if [ "$IS_PRIMARY" = "true" ]; then
+                python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                  --mode snapshot-base \
+                  --cache-dir "$FBUILD_CACHE_X64_DIR" \
+                  --snapshot "${RUNNER_TEMP}/fbuild-base-x64-files.json"
+              fi
+              python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                --mode overlay \
+                --delta-dir "$FBUILD_DELTA_X64_DIR" \
+                --cache-dir "$FBUILD_CACHE_X64_DIR"
+            fi
+          fi
+
+          TOOLS_HASH=$((
+            find _ci/cmd -type f | LC_ALL=C sort | while IFS= read -r f; do sha256_hash "$f"; done
+            sha256_hash _ci/go.mod
+            if [ -f _ci/go.sum ]; then sha256_hash _ci/go.sum; fi
+            echo "fastbuild=${FASTBUILD_VERSION}"
+          ) | sha256_hash | cut -c1-16)
+
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 10 --speed-limit 524288 --max-time 60)
+          download_tarball() {
+            local repo="$1"
+            local sha="$2"
+            local dest="$3"
+            shift 3
+            local attempt
+            for attempt in 1 2 3; do
+              if [ "$dest" != "." ]; then
+                rm -rf "$dest"
+              fi
+              mkdir -p "$dest"
+              if curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" \
+                "https://codeload.github.com/${repo}/tar.gz/${sha}" \
+                | tar -xzf - --strip-components=1 "$@" -C "$dest"; then
+                return 0
+              fi
+              if [ "$dest" != "." ]; then
+                rm -rf "$dest"
+                mkdir -p "$dest"
+              fi
+              if curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "https://api.github.com/repos/${repo}/tarball/${sha}" \
+                | tar -xzf - --strip-components=1 "$@" -C "$dest"; then
+                return 0
+              fi
+              echo "::warning::Retrying tarball download for ${repo}@${sha} (attempt ${attempt}/3)"
+              sleep 2
+            done
+            echo "::error::Failed to download tarball for ${repo}@${sha}"
+            return 1
+          }
+
+          # 1) Download MuseScore and submodules concurrently.
+          download_tarball "$TARGET_REPO" "$COMMIT_SHA" "." "--exclude=*/dev-docs/*" &
+          PID_MS=$!
+
+          SUB_PIDS=()
+          SUB_TMPS=()
+          SUB_PATHS=()
+          SUB_IDX=0
+          while IFS=$'\t' read -r sub_path sub_repo sub_sha; do
+            if [ -z "$sub_path" ] || [ -z "$sub_repo" ] || [ -z "$sub_sha" ]; then
+              continue
+            fi
+            sub_tmp="${RUNNER_TEMP}/_sub_${SUB_IDX}_${RANDOM}"
+            rm -rf "$sub_tmp"
+            download_tarball "$sub_repo" "$sub_sha" "$sub_tmp" &
+            SUB_PIDS+=("$!")
+            SUB_TMPS+=("$sub_tmp")
+            SUB_PATHS+=("$sub_path")
+            SUB_IDX=$((SUB_IDX + 1))
+          done < <(printf '%s' "${SUBMODULES_JSON:-[]}" | jq -r '.[] | "\(.path)\t\(.repo)\t\(.sha)"')
+
+          # 1b) Speculatively extract cached CMake skeleton.tar for primary target.
+          PID_SKEL=""
+          PRIMARY_SKEL_TAR="${CMAKE_SKELETON_DIR}/${PRIMARY_TARGET}/skeleton.tar"
+          if [ -f "$PRIMARY_SKEL_TAR" ]; then
+            (
+              rm -rf build.release
+              mkdir -p build.release
+              tar -xf "$PRIMARY_SKEL_TAR" -C build.release
+            ) &
+            PID_SKEL=$!
+          fi
+
+          # 2) Prepare Go helpers, FASTBuild macOS (x64+ARM), and CMake >= 4.2 in parallel.
+          TOOLS_FLAG="${RUNNER_TEMP}/tools-updated.flag"
+          rm -f "$TOOLS_FLAG"
+          (
+            set -euo pipefail
+            CACHED_HASH=""
+            if [ -f "${TOOLS_CACHE_DIR}/tools.hash" ]; then
+              CACHED_HASH=$(tr -d '\r\n' < "${TOOLS_CACHE_DIR}/tools.hash")
+            fi
+            CACHED_FB_VER=""
+            if [ -f "${TOOLS_CACHE_DIR}/fastbuild.version" ]; then
+              CACHED_FB_VER=$(tr -d '\r\n' < "${TOOLS_CACHE_DIR}/fastbuild.version")
+            fi
+            CACHED_CMAKE_VER=""
+            if [ -f "${TOOLS_CACHE_DIR}/cmake.version" ]; then
+              CACHED_CMAKE_VER=$(tr -d '\r\n' < "${TOOLS_CACHE_DIR}/cmake.version")
+            fi
+            FBUILD_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuild" -type f 2>/dev/null | head -n 1 || true)
+
+            NEED_GO="false"
+            if [ "$CACHED_HASH" != "$TOOLS_HASH" ] \
+              || [ ! -x "${TOOLS_CACHE_DIR}/bin/qmlcachegen-cache" ] \
+              || [ ! -x "${TOOLS_CACHE_DIR}/bin/fbuild-unity-order" ] \
+              || [ ! -x "${TOOLS_CACHE_DIR}/bin/fbuild-progress" ] \
+              || [ ! -x "${TOOLS_CACHE_DIR}/bin/autogen-cache" ]; then
+              NEED_GO="true"
+            fi
+
+            PID_GO=""
+            if [ "$NEED_GO" = "true" ]; then
+              echo "Building macOS Go helpers (tools hash ${TOOLS_HASH})..."
+              (
+                set -euo pipefail
+                if ! command -v go >/dev/null 2>&1; then
+                  HOMEBREW_NO_AUTO_UPDATE=1 brew install go
+                fi
+                cd _ci
+                go build -ldflags="-s -w" -o "${TOOLS_CACHE_DIR}/bin/" ./cmd/...
+              ) &
+              PID_GO=$!
+            fi
+
+            PID_FB=""
+            if [ -z "$FBUILD_EXE" ] || [ "$CACHED_FB_VER" != "$FASTBUILD_VERSION" ]; then
+              echo "Downloading FASTBuild macOS v${FASTBUILD_VERSION}..."
+              (
+                set -euo pipefail
+                rm -rf "${TOOLS_CACHE_DIR}/fastbuild"
+                mkdir -p "${TOOLS_CACHE_DIR}/fastbuild"
+                curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
+                  -o "${RUNNER_TEMP}/fastbuild.zip" \
+                  "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-OSX-x64+ARM-v${FASTBUILD_VERSION}.zip"
+                unzip -oq "${RUNNER_TEMP}/fastbuild.zip" -d "${TOOLS_CACHE_DIR}/fastbuild"
+                find "${TOOLS_CACHE_DIR}/fastbuild" -type f -exec chmod +x {} + 2>/dev/null || true
+                printf '%s\n' "$FASTBUILD_VERSION" > "${TOOLS_CACHE_DIR}/fastbuild.version"
+              ) &
+              PID_FB=$!
+            fi
+
+            PID_CMAKE=""
+            SYSTEM_HAS_FB="false"
+            if command -v cmake >/dev/null 2>&1 && cmake --help 2>/dev/null | grep -q "FASTBuild"; then
+              SYSTEM_HAS_FB="true"
+            fi
+            if [ "$SYSTEM_HAS_FB" != "true" ]; then
+              CACHED_CMAKE_BIN=$(find "${TOOLS_CACHE_DIR}/cmake" -name cmake -type f 2>/dev/null | head -n 1 || true)
+              if [ -z "$CACHED_CMAKE_BIN" ] || [ ! -x "$CACHED_CMAKE_BIN" ] || [ "$CACHED_CMAKE_VER" != "$CMAKE_FALLBACK_VERSION" ]; then
+                echo "Downloading CMake v${CMAKE_FALLBACK_VERSION} macOS universal (FASTBuild generator)..."
+                (
+                  set -euo pipefail
+                  rm -rf "${TOOLS_CACHE_DIR}/cmake"
+                  mkdir -p "${TOOLS_CACHE_DIR}/cmake"
+                  curl -fsSL "${CURL_TIMEOUT_OPTS[@]}" --retry 3 --retry-delay 2 \
+                    "https://github.com/Kitware/CMake/releases/download/v${CMAKE_FALLBACK_VERSION}/cmake-${CMAKE_FALLBACK_VERSION}-macos-universal.tar.gz" \
+                    | tar -xzf - --strip-components=1 -C "${TOOLS_CACHE_DIR}/cmake"
+                  printf '%s\n' "$CMAKE_FALLBACK_VERSION" > "${TOOLS_CACHE_DIR}/cmake.version"
+                ) &
+                PID_CMAKE=$!
+              fi
+            fi
+
+            if [ -n "$PID_GO" ]; then wait "$PID_GO"; fi
+            if [ -n "$PID_FB" ]; then wait "$PID_FB"; fi
+            if [ -n "$PID_CMAKE" ]; then wait "$PID_CMAKE"; fi
+
+            if [ -n "$PID_GO" ] || [ -n "$PID_FB" ] || [ -n "$PID_CMAKE" ]; then
+              printf '%s\n' "$TOOLS_HASH" > "${TOOLS_CACHE_DIR}/tools.hash"
+              echo "true" > "$TOOLS_FLAG"
+            else
+              echo "Reused cached macOS tools (${TOOLS_HASH})."
+            fi
+
+            cp "${TOOLS_CACHE_DIR}/bin/qmlcachegen-cache" "${RUNNER_TEMP}/qmlcachegen-cache"
+            cp "${TOOLS_CACHE_DIR}/bin/fbuild-unity-order" "${RUNNER_TEMP}/fbuild-unity-order"
+            cp "${TOOLS_CACHE_DIR}/bin/fbuild-progress" "${RUNNER_TEMP}/fbuild-progress"
+            cp "${TOOLS_CACHE_DIR}/bin/autogen-cache" "${RUNNER_TEMP}/autogen-cache"
+            chmod +x \
+              "${RUNNER_TEMP}/qmlcachegen-cache" \
+              "${RUNNER_TEMP}/fbuild-unity-order" \
+              "${RUNNER_TEMP}/fbuild-progress" \
+              "${RUNNER_TEMP}/autogen-cache"
+          ) &
+          PID_TOOLS=$!
+
+          # 3) Discover FASTBuild workers over Tailscale concurrently.
+          WORKERS_ENV_FILE="${RUNNER_TEMP}/workers.env"
+          rm -f "$WORKERS_ENV_FILE"
+          PID_WORKERS=""
+          if [ "$DIST_ENABLED" = "true" ]; then
+            python3 - "$WORKERS_ENV_FILE" <<'PY' &
+          import json
+          import os
+          import shutil
+          import socket
+          import subprocess
+          import sys
+          import time
+
+          out_file = sys.argv[1]
+          shard_count = int(os.environ.get("SHARD_COUNT") or "1")
+          assigned_raw = os.environ.get("ASSIGNED_WORKER_HOSTS", "").strip()
+          assigned_order = [h.strip().lower() for h in assigned_raw.split(",") if h.strip()]
+          assigned_set = set(assigned_order)
+          extra_sec_ips = [ip.strip() for ip in os.environ.get("OTHER_SECONDARY_IPS", "").split(",") if ip.strip()]
+
+          if shard_count > 1 and not assigned_order and not extra_sec_ips:
+              print("No workers assigned to this shard; building locally on coordinator.")
+              sys.exit(0)
+
+          expected = len(assigned_order) if assigned_order else int(os.environ["EXPECTED_WORKERS"])
+          prefix = os.environ["NODE_PREFIX"].lower()
+          self_host = os.environ["SELF_HOSTNAME"].lower()
+          port = int(os.environ["FASTBUILD_PORT"])
+
+          ts = shutil.which("tailscale") or next(
+              (p for p in ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale") if os.path.isfile(p)),
+              "",
+          )
+          if not ts:
+              print("::warning::tailscale CLI not found; falling back to local build")
+              sys.exit(0)
+
+          def probe(ip: str) -> bool:
+              try:
+                  with socket.create_connection((ip, port), timeout=1.0):
+                      return True
+              except OSError:
+                  return False
+
+          start = time.time()
+          deadline = start + 60.0
+          ready: dict[str, str] = {}
+          while expected > 0 and time.time() < deadline:
+              out = subprocess.check_output([ts, "status", "--json"], text=True)
+              status = json.loads(out)
+              peers = status.get("Peer") or {}
+              for peer in peers.values():
+                  host = (peer.get("HostName") or "").lower()
+                  if not host.startswith(prefix) or host == self_host or not peer.get("Online"):
+                      continue
+                  if assigned_set and host not in assigned_set:
+                      continue
+                  ipv4 = next((ip for ip in (peer.get("TailscaleIPs") or []) if "." in ip), "")
+                  if ipv4 and host not in ready and probe(ipv4):
+                      ready[host] = ipv4
+                      print(f"Worker ready (+{time.time() - start:.1f}s): {host} ({ipv4}:{port})")
+              if len(ready) >= expected:
+                  break
+              if len(ready) > 0 and (time.time() - start) >= 12.0:
+                  break
+              time.sleep(0.25)
+
+          if assigned_order:
+              ordered_ips = [ready[h] for h in assigned_order if h in ready]
+          else:
+              ordered_ips = [ready[h] for h in sorted(ready)]
+
+          for ip in extra_sec_ips:
+              if ip not in ordered_ips:
+                  ordered_ips.append(ip)
+
+          if not ordered_ips:
+              print("::warning::No FASTBuild workers reachable; falling back to local build")
+              sys.exit(0)
+
+          workers_env = ";".join(ordered_ips)
+          print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow) in {time.time() - start:.1f}s: {workers_env}")
+          with open(out_file, "w", encoding="utf-8") as fh:
+              fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
+          PY
+            PID_WORKERS=$!
+          fi
+
+          # Wait for source tarballs, submodules, tools, skeleton, and worker discovery.
+          wait "$PID_MS"
+          if [ "${#SUB_PIDS[@]}" -gt 0 ]; then
+            for idx in "${!SUB_PIDS[@]}"; do
+              wait "${SUB_PIDS[$idx]}"
+              sub_path="${SUB_PATHS[$idx]}"
+              sub_tmp="${SUB_TMPS[$idx]}"
+              rm -rf "$sub_path"
+              mkdir -p "$(dirname "$sub_path")"
+              mv "$sub_tmp" "$sub_path"
+            done
+          fi
+          wait "$PID_TOOLS"
+          if [ -n "$PID_SKEL" ]; then wait "$PID_SKEL" || true; fi
+          if [ -n "$PID_WORKERS" ]; then wait "$PID_WORKERS"; fi
+
+          if [ -f "$WORKERS_ENV_FILE" ]; then
+            cat "$WORKERS_ENV_FILE" >> "$GITHUB_ENV"
+          fi
+
+          FBUILD_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuild" -type f | head -n 1)
+          if [ -z "$FBUILD_EXE" ]; then
+            echo "::error::fbuild binary not found in ${TOOLS_CACHE_DIR}/fastbuild"
+            exit 1
+          fi
+          chmod +x "$FBUILD_EXE"
+          echo "$(dirname "$FBUILD_EXE")" >> "$GITHUB_PATH"
+
+          CACHED_CMAKE_BIN=$(find "${TOOLS_CACHE_DIR}/cmake" -name cmake -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$CACHED_CMAKE_BIN" ] && [ -x "$CACHED_CMAKE_BIN" ]; then
+            echo "$(dirname "$CACHED_CMAKE_BIN")" >> "$GITHUB_PATH"
+          fi
+
+          # Locate Qt 6 root (Qt 6 macOS installs under <ver>/macos, fallback clang_64).
+          if [ -d "${QT_BASE_DIR}/${QT_VERSION}/macos" ]; then
+            QT_ROOT_DIR="${QT_BASE_DIR}/${QT_VERSION}/macos"
+          else
+            QT_ROOT_DIR="${QT_BASE_DIR}/${QT_VERSION}/clang_64"
+          fi
+          echo "${QT_ROOT_DIR}/bin" >> "$GITHUB_PATH"
+          echo "QT_ROOT_DIR=${QT_ROOT_DIR}" >> "$GITHUB_ENV"
+          echo "Qt6_DIR=${QT_ROOT_DIR}/lib/cmake/Qt6" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=${QT_ROOT_DIR}" >> "$GITHUB_ENV"
+
+          # Wrap qmlcachegen with qmlcachegen-cache.
+          QMLCACHEGEN_PATH=$(find "${QT_ROOT_DIR}/libexec" "${QT_ROOT_DIR}/bin" -maxdepth 1 -name "qmlcachegen" 2>/dev/null | head -n 1 || true)
+          if [ -z "$QMLCACHEGEN_PATH" ]; then
+            echo "::error::qmlcachegen not found under ${QT_ROOT_DIR}"
+            exit 1
+          fi
+          QMLCACHEGEN_REAL="${QMLCACHEGEN_PATH}.real"
+          if [ ! -f "$QMLCACHEGEN_REAL" ]; then
+            mv "$QMLCACHEGEN_PATH" "$QMLCACHEGEN_REAL"
+          fi
+          cp "${RUNNER_TEMP}/qmlcachegen-cache" "$QMLCACHEGEN_PATH"
+          chmod +x "$QMLCACHEGEN_PATH" "$QMLCACHEGEN_REAL"
+
+          BIN_HASH=$(sha256_hash "$QMLCACHEGEN_REAL" | awk '{print $1}')
+          MOC_PATH=$(find "${QT_ROOT_DIR}/libexec" "${QT_ROOT_DIR}/bin" -maxdepth 1 -name "moc" 2>/dev/null | head -n 1 || true)
+          UIC_PATH=$(find "${QT_ROOT_DIR}/libexec" "${QT_ROOT_DIR}/bin" -maxdepth 1 -name "uic" 2>/dev/null | head -n 1 || true)
+          LRELEASE_PATH=$(find "${QT_ROOT_DIR}/bin" "${QT_ROOT_DIR}/libexec" -maxdepth 1 -name "lrelease" 2>/dev/null | head -n 1 || true)
+          MOC_HASH=""
+          if [ -n "$MOC_PATH" ]; then MOC_HASH=$(sha256_hash "$MOC_PATH" | awk '{print $1}'); fi
+          UIC_HASH=""
+          if [ -n "$UIC_PATH" ]; then UIC_HASH=$(sha256_hash "$UIC_PATH" | awk '{print $1}'); fi
+          LRELEASE_HASH=""
+          if [ -n "$LRELEASE_PATH" ]; then LRELEASE_HASH=$(sha256_hash "$LRELEASE_PATH" | awk '{print $1}'); fi
+          LRELEASE_VERSION="${QT_VERSION}-${LRELEASE_HASH:0:12}"
+
+          # Resolve real AppleClang binaries inside Xcode.app (not /usr/bin xcrun shims) for FASTBuild distribution.
+          REAL_CC=$(xcrun -f clang)
+          REAL_CXX=$(xcrun -f clang++)
+          echo "Real AppleClang: CC=${REAL_CC} | CXX=${REAL_CXX}"
+
+          # Generate _en.ts placeholder translations just like upstream build_macos.yml.
+          export PATH="${QT_ROOT_DIR}/bin:${PATH}"
+          bash ./tools/translations/run_lupdate.sh
+
+          FBUILD_ARM64_BEFORE=$(find "$FBUILD_CACHE_ARM64_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+          FBUILD_X64_BEFORE=$(find "$FBUILD_CACHE_X64_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+          TOOLS_UPDATED="false"
+          if [ -f "$TOOLS_FLAG" ]; then TOOLS_UPDATED="true"; fi
+
+          {
+            echo "CC=${REAL_CC}"
+            echo "CXX=${REAL_CXX}"
+            echo "QMLCACHEGEN_REAL=${QMLCACHEGEN_REAL}"
+            echo "QMLCACHEGEN_CACHE_DIR=${QMLCACHE_DIR}"
+            echo "QMLCACHEGEN_BIN_HASH=${BIN_HASH}"
+            echo "AUTOGEN_CACHE_DIR=${AUTOGEN_CACHE_DIR}"
+            echo "AUTOGEN_QT_VERSION=${QT_VERSION}"
+            echo "AUTOGEN_MOC_HASH=${MOC_HASH}"
+            echo "AUTOGEN_UIC_HASH=${UIC_HASH}"
+            echo "LRELEASE_VERSION=${LRELEASE_VERSION}"
+            echo "FBUILD_ARM64_COUNT_BEFORE=${FBUILD_ARM64_BEFORE}"
+            echo "FBUILD_X64_COUNT_BEFORE=${FBUILD_X64_BEFORE}"
+            echo "TOOLS_UPDATED=${TOOLS_UPDATED}"
+          } >> "$GITHUB_ENV"
+
+      - name: Configure and build with FASTBuild
+        id: build
+        if: steps.elect.outputs.role == 'coordinator'
+        shell: bash
+        env:
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          QT_MODULES_HASH: ${{ needs.prepare.outputs.qt_modules_hash }}
+          PRIMARY_TARGET: ${{ needs.prepare.outputs.primary_target }}
+          EXTRA_TARGETS_CSV: ${{ needs.prepare.outputs.extra_targets_csv }}
+          BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
+          SHARD_INDEX: ${{ steps.elect.outputs.shard_index }}
+          SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
+          SHARD_WEIGHTS: ${{ steps.elect.outputs.shard_weights }}
+          PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
+          PRIMARY_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
+        run: |
+          set -euo pipefail
+
+          REPO_ROOT="$PWD"
+          MUSESCORE_REVISION="${SHORT_SHA:0:7}"
+          BUILD_MODE="devel"
+          CMAKE_VER=$(cmake --version | awk 'NR==1{print $3}')
+          CLANG_VER=$("$CXX" --version | awk 'NR==1{print $0}')
+          XCODE_SDK=$(xcrun --show-sdk-version 2>/dev/null || echo "unknown")
+          NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          echo "CMake: ${CMAKE_VER} | SDK: ${XCODE_SDK} | ${CLANG_VER}"
+
+          rm -f "${RUNNER_TEMP}/cmake-skeleton-updated.flag" "${RUNNER_TEMP}/lrelease-save.log"
+          SF_VERSION_BEFORE=""
+          if [ -f "share/sound/MuseScore_General_version.txt" ]; then
+            SF_VERSION_BEFORE=$(tr -d '\r\n' < share/sound/MuseScore_General_version.txt)
+          fi
+
+          # Upstream buildscripts/ci/macos/build.sh reads build.artifacts/env/build_mode.env.
+          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m "$BUILD_MODE"
+          bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
+
+          target_fbuild_cache() {
+            case "$1" in
+              macos_arm64) echo "$FBUILD_CACHE_ARM64_DIR" ;;
+              *) echo "$FBUILD_CACHE_X64_DIR" ;;
+            esac
+          }
+
+          package_macos_target() {
+            local target="$1"
+            rm -rf applebuild build.artifacts/MuseScore-Studio-*.dmg
+            cmake --install build.release
+            bash ./buildscripts/ci/macos/package.sh
+            mkdir -p out
+            local built_dmg
+            built_dmg=$(ls -1t build.artifacts/MuseScore-Studio-*.dmg | head -n 1)
+            if [ "$target" = "macos_arm64" ]; then
+              cp -f "$built_dmg" "out/MuseScore-Studio-macOS-arm64.dmg"
+            else
+              cp -f "$built_dmg" "out/MuseScore-Studio-macOS-x86_64.dmg"
+            fi
+          }
+
+          configure_target() {
+            local target="$1"
+            local fb_cache="$2"
+            local pre_extracted="$3"
+            local skel_dir="${CMAKE_SKELETON_DIR}/${target}"
+            local cfg_hash
+            cfg_hash=$(python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+              --mode hash \
+              --repo-dir "$REPO_ROOT" \
+              --extra "target=${target}" \
+              --extra "qt=${QT_VERSION}" \
+              --extra "qtmod=${QT_MODULES_HASH}" \
+              --extra "clang=${CLANG_VER}" \
+              --extra "sdk=${XCODE_SDK}" \
+              --extra "cmake=${CMAKE_VER}")
+            echo "CMake config hash (${target}): ${cfg_hash}"
+
+            local restore_args=(
+              --mode restore
+              --build-dir build.release
+              --cache-dir "$skel_dir"
+              --hash "$cfg_hash"
+              --build-number "$BUILD_NUMBER"
+              --revision "$MUSESCORE_REVISION"
+              --soundfont-dir share/sound
+            )
+            if [ "$IS_PRIMARY" = "true" ]; then
+              restore_args+=(--restore-soundfont)
+            fi
+            if [ "$pre_extracted" = "true" ]; then
+              restore_args+=(--pre-extracted)
+            fi
+
+            if python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" "${restore_args[@]}"; then
+              bash ./buildscripts/ci/tools/make_release_channel_env.sh -c dev
+              bash ./buildscripts/ci/tools/make_version_env.sh "$BUILD_NUMBER"
+              bash ./buildscripts/ci/tools/make_revision_env.sh "$MUSESCORE_REVISION"
+              bash ./buildscripts/ci/tools/make_branch_env.sh "$TARGET_REF"
+              return 0
+            fi
+
+            rm -rf build.release
+            python3 "${RUNNER_TEMP}/upstream_cmake_configure.py" \
+              --mode configure \
+              --target "$target" \
+              --repo-dir "$REPO_ROOT" \
+              --build-number "$BUILD_NUMBER" \
+              --revision "$MUSESCORE_REVISION" \
+              --target-ref "$TARGET_REF" \
+              --cache-path "$fb_cache"
+
+            if [ "$IS_PRIMARY" = "true" ]; then
+              python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+                --mode save \
+                --build-dir build.release \
+                --cache-dir "$skel_dir" \
+                --hash "$cfg_hash" \
+                --build-number "$BUILD_NUMBER" \
+                --revision "$MUSESCORE_REVISION" \
+                --soundfont-dir share/sound \
+                --sf-version-before "$SF_VERSION_BEFORE"
+              echo "true" > "${RUNNER_TEMP}/cmake-skeleton-updated.flag"
+            fi
+          }
+
+          run_fbuild() {
+            local bdir="$1"
+            local bff_file="$2"
+            local fb_target="$3"
+            local stats_json="$4"
+            local fb_args=(-config "$bff_file" -cache -summary -j"${NCPU}")
+            if [ -n "${FASTBUILD_WORKERS:-}" ]; then
+              fb_args+=(-dist)
+            fi
+            fb_args+=("$fb_target")
+            (
+              cd "$bdir"
+              fbuild "${fb_args[@]}"
+            ) | "${RUNNER_TEMP}/fbuild-progress" -stats-json "$stats_json"
+          }
+
+          PRIMARY_FB_CACHE=$(target_fbuild_cache "$PRIMARY_TARGET")
+          EXPECTED_SECONDARIES=$((SHARD_COUNT - 1))
+          SYNC_SERVER_PID=""
+          SYNC_SERVER_LOG="${RUNNER_TEMP}/shard-sync-server.log"
+          LIBS_DONE="${RUNNER_TEMP}/shard-libs.done"
+          CACHE_DONE="${RUNNER_TEMP}/shard-cache.done"
+          rm -f "$LIBS_DONE" "$CACHE_DONE" "$SYNC_SERVER_LOG"
+
+          if [ "$IS_PRIMARY" = "true" ] && [ "$DIST_ENABLED" = "true" ]; then
+            python3 "${RUNNER_TEMP}/shard_sync.py" \
+              --mode server \
+              --port "$CONTROL_PORT" \
+              --expected-shards "$EXPECTED_SECONDARIES" \
+              --build-dir "${REPO_ROOT}/build.release" \
+              --fbuild-cache-dir "$PRIMARY_FB_CACHE" \
+              --qmlcache-dir "$QMLCACHE_DIR" \
+              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
+              --libs-done-file "$LIBS_DONE" \
+              --cache-done-file "$CACHE_DONE" \
+              >"$SYNC_SERVER_LOG" 2>&1 &
+            SYNC_SERVER_PID=$!
+          fi
+
+          cleanup_sync_server() {
+            if [ -n "$SYNC_SERVER_PID" ]; then
+              python3 "${RUNNER_TEMP}/shard_sync.py" --mode shutdown --port "$CONTROL_PORT" >/dev/null 2>&1 || true
+              wait "$SYNC_SERVER_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_sync_server EXIT
+
+          CACHE_SNAP="${RUNNER_TEMP}/cache-before.json"
+          if [ "$IS_PRIMARY" != "true" ] && [ "$SHARD_COUNT" -gt 1 ]; then
+            python3 "${RUNNER_TEMP}/shard_sync.py" \
+              --mode snapshot-cache \
+              --fbuild-cache-dir "$PRIMARY_FB_CACHE" \
+              --qmlcache-dir "$QMLCACHE_DIR" \
+              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
+              --out "$CACHE_SNAP"
+          fi
+
+          PRE_EXTRACTED="false"
+          if [ -f "build.release/fbuild.bff" ]; then
+            PRE_EXTRACTED="true"
+          fi
+          configure_target "$PRIMARY_TARGET" "$PRIMARY_FB_CACHE" "$PRE_EXTRACTED"
+
+          SHARD_MANIFEST="${RUNNER_TEMP}/shard-${SHARD_INDEX}-manifest.json"
+          STATS_JSON="${RUNNER_TEMP}/fbuild-stats-${PRIMARY_TARGET}.json"
+          LRELEASE_PENDING="${RUNNER_TEMP}/lrelease-pending-${PRIMARY_TARGET}.json"
+          UNITY_ARGS=(
+            -worker-limit 32
+            -decouple-compile-libs
+            -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache"
+            -lrelease-cache-dir "$LRELEASE_CACHE_DIR"
+            -lrelease-version "$LRELEASE_VERSION"
+            -lrelease-pending-json "$LRELEASE_PENDING"
+            -stats-json "$STATS_JSON"
+          )
+          if [ "$SHARD_COUNT" -gt 1 ]; then
+            UNITY_ARGS+=(
+              -shard-count "$SHARD_COUNT"
+              -shard-index "$SHARD_INDEX"
+              -shard-weights "$SHARD_WEIGHTS"
+              -shard-manifest "$SHARD_MANIFEST"
+            )
+            if [ "$IS_PRIMARY" = "true" ]; then
+              UNITY_ARGS+=(-emit-phase3-bff "${REPO_ROOT}/build.release/fbuild-link.bff")
+            fi
+          fi
+          "${RUNNER_TEMP}/fbuild-unity-order" "${UNITY_ARGS[@]}" "build.release/fbuild.bff"
+
+          if [ "$SHARD_COUNT" -gt 1 ] && [ "$IS_PRIMARY" != "true" ]; then
+            echo "=== Secondary Shard ${SHARD_INDEX}/${SHARD_COUNT} (${PRIMARY_TARGET}): Building shard_${SHARD_INDEX} ==="
+            run_fbuild build.release fbuild.bff "shard_${SHARD_INDEX}" "$STATS_JSON"
+
+            echo "=== Secondary Shard ${SHARD_INDEX}: Uploading .a files to Primary (${PRIMARY_IP}:${CONTROL_PORT}, job '${PRIMARY_JOB_NAME}') ==="
+            python3 "${RUNNER_TEMP}/shard_sync.py" \
+              --mode send-libs \
+              --primary-ip "$PRIMARY_IP" \
+              --port "$CONTROL_PORT" \
+              --shard "$SHARD_INDEX" \
+              --manifest "$SHARD_MANIFEST" \
+              --build-dir "${REPO_ROOT}/build.release" \
+              --build-job-name "$PRIMARY_JOB_NAME"
+
+            echo "=== Secondary Shard ${SHARD_INDEX}: Uploading new cache entries to Primary (${PRIMARY_IP}:${CONTROL_PORT}, job '${PRIMARY_JOB_NAME}') ==="
+            python3 "${RUNNER_TEMP}/shard_sync.py" \
+              --mode send-cache-delta \
+              --primary-ip "$PRIMARY_IP" \
+              --port "$CONTROL_PORT" \
+              --shard "$SHARD_INDEX" \
+              --snapshot "$CACHE_SNAP" \
+              --fbuild-cache-dir "$PRIMARY_FB_CACHE" \
+              --qmlcache-dir "$QMLCACHE_DIR" \
+              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
+              --build-job-name "$PRIMARY_JOB_NAME"
+            exit 0
+          fi
+
+          if [ "$SHARD_COUNT" -gt 1 ]; then
+            echo "=== Primary Phase 1 (${PRIMARY_TARGET}): Building shard_1 ==="
+            run_fbuild build.release fbuild.bff shard_1 "$STATS_JSON"
+
+            echo "=== Primary Phase 2 (${PRIMARY_TARGET}): Waiting for ${EXPECTED_SECONDARIES} secondary shard .a uploads ==="
+            python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait --done-file "$LIBS_DONE" --timeout 1800
+
+            echo "=== Primary Phase 3 (${PRIMARY_TARGET}): Final link ==="
+            run_fbuild build.release fbuild-link.bff phase3_link "$STATS_JSON"
+          else
+            echo "=== Primary Single-Coordinator Build (${PRIMARY_TARGET}) ==="
+            run_fbuild build.release fbuild.bff all "$STATS_JSON"
+          fi
+
+          if [ -f "$LRELEASE_PENDING" ]; then
+            python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+              --mode save-lrelease \
+              --pending-json "$LRELEASE_PENDING" \
+              --lrelease-cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
+          fi
+
+          if [ "$SHARD_COUNT" -gt 1 ]; then
+            echo "=== Primary Phase 4 (${PRIMARY_TARGET}): Waiting briefly for secondary cache delta sync ==="
+            python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait --done-file "$CACHE_DONE" --timeout 90 || echo "Warning: timed out waiting for secondary cache delta"
+          fi
+
+          package_macos_target "$PRIMARY_TARGET"
+
+          # Build extra target (e.g. macos_x86_64 when both arm64 & x86_64 selected) on Primary with all workers.
+          if [ -n "$EXTRA_TARGETS_CSV" ]; then
+            IFS=',' read -r -a EXTRA_LIST <<< "$EXTRA_TARGETS_CSV"
+            for extra_target in "${EXTRA_LIST[@]}"; do
+              if [ -z "$extra_target" ]; then continue; fi
+              extra_fb_cache=$(target_fbuild_cache "$extra_target")
+              extra_stats="${RUNNER_TEMP}/fbuild-stats-${extra_target}.json"
+              extra_lrel="${RUNNER_TEMP}/lrelease-pending-${extra_target}.json"
+
+              echo "=== Extra Target Build (${extra_target}) ==="
+              configure_target "$extra_target" "$extra_fb_cache" "false"
+              "${RUNNER_TEMP}/fbuild-unity-order" \
+                -worker-limit 32 \
+                -decouple-compile-libs \
+                -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache" \
+                -lrelease-cache-dir "$LRELEASE_CACHE_DIR" \
+                -lrelease-version "$LRELEASE_VERSION" \
+                -lrelease-pending-json "$extra_lrel" \
+                -stats-json "$extra_stats" \
+                "build.release/fbuild.bff"
+
+              run_fbuild build.release fbuild.bff all "$extra_stats"
+
+              if [ -f "$extra_lrel" ]; then
+                python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
+                  --mode save-lrelease \
+                  --pending-json "$extra_lrel" \
+                  --lrelease-cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
+              fi
+
+              package_macos_target "$extra_target"
+            done
+          fi
+
+          if [ -n "$SYNC_SERVER_PID" ]; then
+            python3 "${RUNNER_TEMP}/shard_sync.py" --mode mark-done --port "$CONTROL_PORT" || true
+            sleep 2
+            echo "=== Shard Sync Log ==="
+            cat "$SYNC_SERVER_LOG" || true
+          fi
+
+          {
+            echo "UPLOAD_ARTIFACT_ARM64=MU4_${BUILD_NUMBER}_macOS_arm64_${BRANCH_SLUG}_${SHORT_SHA}"
+            echo "UPLOAD_ARTIFACT_X64=MU4_${BUILD_NUMBER}_macOS_x86_64_${BRANCH_SLUG}_${SHORT_SHA}"
+          } >> "$GITHUB_ENV"
+
+      - name: Help remaining coordinators as FBuildWorker
+        if: steps.elect.outputs.role == 'coordinator' && steps.elect.outputs.is_primary != 'true' && needs.prepare.outputs.dist_enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
+          BUILD_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
+          BUILD_STEP_NAME: Configure and build with FASTBuild
+        run: |
+          set -euo pipefail
+          FBUILD_WORKER_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuildworker" -type f | head -n 1 || true)
+          if [ -z "$FBUILD_WORKER_EXE" ]; then
+            exit 0
+          fi
+          chmod +x "$FBUILD_WORKER_EXE"
+          NCPU=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          LOG_FILE="${RUNNER_TEMP}/fbuildworker-overflow.log"
+          echo "Secondary shard finished early; morphing into fbuildworker (${NCPU} cores) to help Primary (job '${BUILD_JOB_NAME}') and remaining coordinators..."
+          "$FBUILD_WORKER_EXE" -console -cpus="${NCPU}" -minfreememory=128 >"$LOG_FILE" 2>&1 &
+          WORKER_PID=$!
+
+          python3 "${RUNNER_TEMP}/shard_sync.py" \
+            --mode wait-done \
+            --primary-ip "$PRIMARY_IP" \
+            --port "$CONTROL_PORT" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --build-job-name "$BUILD_JOB_NAME" \
+            --build-step-name "$BUILD_STEP_NAME" \
+            --timeout 3600
+
+          kill "$WORKER_PID" 2>/dev/null || true
+          wait "$WORKER_PID" 2>/dev/null || true
+
+      - name: Publish to rolling pre-release
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ needs.prepare.outputs.repository }}
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+        run: |
+          set -euo pipefail
+          ASSET_ARGS=()
+          if [ "$BUILD_ARM64" = "true" ] && [ -f "out/MuseScore-Studio-macOS-arm64.dmg" ]; then
+            ASSET_ARGS+=(--asset "macos_arm64=out/MuseScore-Studio-macOS-arm64.dmg")
+          fi
+          if [ "$BUILD_X64" = "true" ] && [ -f "out/MuseScore-Studio-macOS-x86_64.dmg" ]; then
+            ASSET_ARGS+=(--asset "macos_x86_64=out/MuseScore-Studio-macOS-x86_64.dmg")
+          fi
+          if [ "${#ASSET_ARGS[@]}" -eq 0 ]; then
+            echo "No macOS release assets to publish."
+            exit 0
+          fi
+
+          python3 "${RUNNER_TEMP}/rolling_release.py" \
+            --mode publish \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG" \
+            --source-repo "$TARGET_REPO" \
+            --source-ref "$TARGET_REF" \
+            --sha "$COMMIT_SHA" \
+            --build-number "$BUILD_NUMBER" \
+            "${ASSET_ARGS[@]}"
+
+      - name: Upload macos_arm64 DMG artifact
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release != 'true' && needs.prepare.outputs.upload_build_artifacts == 'true' && needs.prepare.outputs.build_macos_arm64 == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.UPLOAD_ARTIFACT_ARM64 }}
+          path: out/MuseScore-Studio-macOS-arm64.dmg
+          retention-days: 14
+
+      - name: Upload macos_x86_64 DMG artifact
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release != 'true' && needs.prepare.outputs.upload_build_artifacts == 'true' && needs.prepare.outputs.build_macos_x86_64 == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.UPLOAD_ARTIFACT_X64 }}
+          path: out/MuseScore-Studio-macOS-x86_64.dmg
+          retention-days: 14
+
+      - name: Prepare caches and write summary
+        id: cache-prep
+        if: steps.elect.outputs.is_primary == 'true' && always()
+        shell: bash
+        env:
+          TARGET_REPO: ${{ needs.prepare.outputs.repository }}
+          TARGET_REF: ${{ needs.prepare.outputs.ref }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
+          IS_WARMUP: ${{ needs.prepare.outputs.is_warmup }}
+          IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
+          BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
+          COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
+          CLEAN_CACHE: ${{ inputs.clean_cache }}
+          SKIP_FBUILD_CACHE: ${{ inputs.skip_fbuild_cache }}
+          RESTORE_ARM64_KEY: ${{ steps.restore-fbuild-arm64.outputs.cache-matched-key }}
+          RESTORE_X64_KEY: ${{ steps.restore-fbuild-x64.outputs.cache-matched-key }}
+          RESTORE_META_KEY: ${{ steps.restore-meta.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+
+          TS="$(date -u +%Y%m%d%H%M%S)"
+          QML_STATS=$("${RUNNER_TEMP}/qmlcachegen-cache" --qmlcachegen-cache-stats 2>/dev/null || echo "qmlcachegen-cache: stats unavailable")
+          echo "$QML_STATS"
+          "${RUNNER_TEMP}/qmlcachegen-cache" --qmlcachegen-cache-prune --max-mb 128 || true
+
+          AUTOGEN_STATS=$("${RUNNER_TEMP}/autogen-cache" --autogen-cache-stats 2>/dev/null || echo "autogen-cache: stats unavailable")
+          echo "$AUTOGEN_STATS"
+          "${RUNNER_TEMP}/autogen-cache" --autogen-cache-prune --max-mb 256 || true
+
+          rm -f "${QMLCACHE_DIR}/stats.log" "${AUTOGEN_CACHE_DIR}/stats.log"
+
+          prune_fbuild_dir() {
+            local dir="$1"
+            local max_mb="$2"
+            python3 - "$dir" "$max_mb" <<'PY'
+          import os
+          import sys
+
+          root = sys.argv[1]
+          max_bytes = int(sys.argv[2]) * 1024 * 1024
+          items = []
+          total = 0
+          for cur, _, files in os.walk(root):
+              for f in files:
+                  full = os.path.join(cur, f)
+                  try:
+                      st = os.stat(full)
+                  except OSError:
+                      continue
+                  items.append((st.st_mtime, st.st_size, full))
+                  total += st.st_size
+          if total > max_bytes:
+              items.sort()
+              removed = 0
+              for _, sz, path in items:
+                  if total <= max_bytes:
+                      break
+                  try:
+                      os.remove(path)
+                      total -= sz
+                      removed += 1
+                  except OSError:
+                      pass
+              print(f"Pruned {removed} oldest FASTBuild entries from {root} (remaining {total / (1024*1024):.1f} MiB)")
+          PY
+          }
+
+          SAVE_ARM64="false"
+          SAVE_ARM64_DELTA="false"
+          if [ "$BUILD_ARM64" = "true" ]; then
+            prune_fbuild_dir "$FBUILD_CACHE_ARM64_DIR" 2048
+            ARM_AFTER=$(find "$FBUILD_CACHE_ARM64_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+            ARM_NEW=$((ARM_AFTER - ${FBUILD_ARM64_COUNT_BEFORE:-0}))
+            if [ "$ARM_AFTER" -gt 0 ]; then
+              if [ "$IS_BASE_BRANCH" = "true" ]; then
+                if [ "$ARM_NEW" -ge 5 ] || [ "$IS_WARMUP" = "true" ] || [ -z "$RESTORE_ARM64_KEY" ] || [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_FBUILD_CACHE" = "true" ]; then
+                  SAVE_ARM64="true"
+                fi
+              else
+                DELTA_OUT=$(python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                  --mode extract \
+                  --cache-dir "$FBUILD_CACHE_ARM64_DIR" \
+                  --snapshot "${RUNNER_TEMP}/fbuild-base-arm64-files.json" \
+                  --delta-dir "$FBUILD_DELTA_ARM64_DIR" \
+                  --max-mb 256)
+                echo "arm64 delta: $DELTA_OUT"
+                DELTA_FILES=$(printf '%s\n' "$DELTA_OUT" | sed -n 's/.*DELTA_FILES=\([0-9]*\).*/\1/p')
+                if [ "${DELTA_FILES:-0}" -gt 0 ]; then
+                  SAVE_ARM64_DELTA="true"
+                fi
+              fi
+            fi
+          fi
+
+          SAVE_X64="false"
+          SAVE_X64_DELTA="false"
+          if [ "$BUILD_X64" = "true" ]; then
+            prune_fbuild_dir "$FBUILD_CACHE_X64_DIR" 2048
+            X64_AFTER=$(find "$FBUILD_CACHE_X64_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+            X64_NEW=$((X64_AFTER - ${FBUILD_X64_COUNT_BEFORE:-0}))
+            if [ "$X64_AFTER" -gt 0 ]; then
+              if [ "$IS_BASE_BRANCH" = "true" ]; then
+                if [ "$X64_NEW" -ge 5 ] || [ "$IS_WARMUP" = "true" ] || [ -z "$RESTORE_X64_KEY" ] || [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_FBUILD_CACHE" = "true" ]; then
+                  SAVE_X64="true"
+                fi
+              else
+                DELTA_OUT=$(python3 "${RUNNER_TEMP}/fbuild_delta_cache.py" \
+                  --mode extract \
+                  --cache-dir "$FBUILD_CACHE_X64_DIR" \
+                  --snapshot "${RUNNER_TEMP}/fbuild-base-x64-files.json" \
+                  --delta-dir "$FBUILD_DELTA_X64_DIR" \
+                  --max-mb 256)
+                echo "x86_64 delta: $DELTA_OUT"
+                DELTA_FILES=$(printf '%s\n' "$DELTA_OUT" | sed -n 's/.*DELTA_FILES=\([0-9]*\).*/\1/p')
+                if [ "${DELTA_FILES:-0}" -gt 0 ]; then
+                  SAVE_X64_DELTA="true"
+                fi
+              fi
+            fi
+          fi
+
+          QML_MISSES=$(printf '%s' "$QML_STATS" | sed -n 's/.* \([0-9]*\) misses.*/\1/p')
+          AUTOGEN_MISSES=$(printf '%s' "$AUTOGEN_STATS" | sed -n 's/.* \([0-9]*\) misses.*/\1/p')
+          LRELEASE_SAVED="0"
+          if [ -f "${RUNNER_TEMP}/lrelease-save.log" ]; then
+            LRELEASE_SAVED=$(sed -n 's/^LRELEASE_SAVED=\([0-9]*\).*/\1/p' "${RUNNER_TEMP}/lrelease-save.log" | awk '{s+=$1} END{print s+0}')
+          fi
+
+          SAVE_META="false"
+          if [ -z "$RESTORE_META_KEY" ] \
+            || [ "$CLEAN_CACHE" = "true" ] \
+            || [ "${TOOLS_UPDATED:-false}" = "true" ] \
+            || [ -f "${RUNNER_TEMP}/cmake-skeleton-updated.flag" ] \
+            || [ "${QML_MISSES:-0}" -gt 0 ] \
+            || [ "${AUTOGEN_MISSES:-0}" -gt 0 ] \
+            || [ "${LRELEASE_SAVED:-0}" -gt 0 ]; then
+            SAVE_META="true"
+          fi
+
+          {
+            echo "timestamp=${TS}"
+            echo "save_fbuild_arm64=${SAVE_ARM64}"
+            echo "save_fbuild_arm64_delta=${SAVE_ARM64_DELTA}"
+            echo "save_fbuild_x64=${SAVE_X64}"
+            echo "save_fbuild_x64_delta=${SAVE_X64_DELTA}"
+            echo "save_meta=${SAVE_META}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### MuseScore macOS Fast Build"
+            echo "- **Source**: \`${TARGET_REPO}@${TARGET_REF}\` (\`${SHORT_SHA}\`)"
+            echo "- **Targets**: \`${TARGETS_CSV}\` | **Qt**: \`${QT_VERSION}\` | **Cluster**: \`${TOTAL_NODES}n / K${COORDINATOR_COUNT}\`"
+            if [ "$PUBLISH_RELEASE" = "true" ]; then
+              echo "- **Release**: \`${RELEASE_TAG}\`"
+            fi
+            echo "- **Caches saved**: arm64=\`${SAVE_ARM64}\`, arm64_delta=\`${SAVE_ARM64_DELTA}\`, x86_64=\`${SAVE_X64}\`, x86_64_delta=\`${SAVE_X64_DELTA}\`, meta=\`${SAVE_META}\`"
+            echo "- ${QML_STATS}"
+            echo "- ${AUTOGEN_STATS}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save FASTBuild arm64 cache
+        if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_arm64 == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.FBUILD_CACHE_ARM64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+
+      - name: Save FASTBuild arm64 branch delta cache
+        if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_arm64_delta == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.FBUILD_DELTA_ARM64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+
+      - name: Save FASTBuild x86_64 cache
+        if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_x64 == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.FBUILD_CACHE_X64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+
+      - name: Save FASTBuild x86_64 branch delta cache
+        if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_x64_delta == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.FBUILD_DELTA_X64_DIR }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+
+      - name: Save meta cache
+        if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_meta == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.META_CACHE_DIR }}
+          key: meta-macos-qt${{ needs.prepare.outputs.qt_version }}-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}

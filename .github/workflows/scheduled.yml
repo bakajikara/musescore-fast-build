@@ -94,3 +94,39 @@ jobs:
       run_vtest: true
       publish_vtest_pngs: true
       upload_build_artifacts: false
+
+  macos_arm64:
+    name: macOS (arm64)
+    needs: linux_vtest
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/build_macos.yml
+    secrets: inherit
+    with:
+      repository: musescore/MuseScore
+      ref: main
+      macos_arm64: true
+      macos_x86_64: false
+      nodes: "5"
+      coordinators: "3"
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      publish_release: true
+      release_tag: nightly
+      upload_build_artifacts: false
+
+  macos_x86_64:
+    name: macOS (x86_64)
+    needs: macos_arm64
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/build_macos.yml
+    secrets: inherit
+    with:
+      repository: musescore/MuseScore
+      ref: main
+      macos_arm64: false
+      macos_x86_64: true
+      nodes: "5"
+      coordinators: "3"
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      publish_release: true
+      release_tag: nightly
+      upload_build_artifacts: false
