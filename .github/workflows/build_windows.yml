@@ -620,7 +620,7 @@ jobs:
           set -euo pipefail
 
           # Fetch CI repo scripts via tarball instead of actions/checkout.
-          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 10240 --max-time 60)
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 51200 --max-time 180)
           CI_FETCHED="false"
           for attempt in 1 2 3; do
             rm -rf _ci
@@ -705,7 +705,7 @@ jobs:
           mkdir -p "$FBUILD_DIR"
           mkdir -p "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
-          curl -fsSL --connect-timeout 15 --speed-time 20 --speed-limit 10240 --max-time 60 \
+          curl -fsSL --connect-timeout 15 --speed-time 20 --speed-limit 51200 --max-time 180 \
             --retry 3 --retry-delay 2 \
             -o "${TEMP_POSIX}/fastbuild.zip" \
             "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
@@ -895,7 +895,7 @@ jobs:
           ) | sha256sum | cut -c1-16)
 
           TAR_EXE="/c/Windows/System32/tar.exe"
-          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 10240 --max-time 60)
+          CURL_TIMEOUT_OPTS=(--connect-timeout 15 --speed-time 20 --speed-limit 51200 --max-time 180)
           download_tarball() {
             local repo="$1"
             local sha="$2"
@@ -1609,6 +1609,7 @@ jobs:
           echo "Secondary shard finished early; morphing into FBuildWorker to help remaining coordinators..."
           "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
 
+          echo "Waiting for Primary (${PRIMARY_IP:-api-fallback}:${CONTROL_PORT}, job '${BUILD_JOB_NAME}')..."
           python3 "${RUNNER_TEMP}/shard_sync.py" \
             --mode wait-done \
             --primary-ip "${PRIMARY_IP}" \

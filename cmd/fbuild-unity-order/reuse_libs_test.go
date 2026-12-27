@@ -277,6 +277,10 @@ func TestReuseBatchEquivalenceForQmlTypeRegistrar(t *testing.T) {
   writeTestFile(t, filepath.Join(prevDir, "src", "appshell", "appshell_qml_qmltyperegistrations.cpp"), "#include \"muse_update_model.h\"\nvoid qml_register_types_MuseScore_AppShell() {}\n")
   writeTestFile(t, filepath.Join(prevDir, "src", "custom", "custom_qml_qmltyperegistrations.cpp"), "void qml_register_types_MuseScore_Custom() {}\n")
 
+  // CMake's root clean.bat lists every generated file for deletion and must never taint targets.
+  writeTestFile(t, filepath.Join(prevDir, "clean.bat"), "del /f /q src\\engraving\\engraving_qml_qmltyperegistrations.cpp\ndel /f /q muse\\update\\a.gen\n")
+  writeTestFile(t, filepath.Join(curDir, "clean.bat"), "del /f /q src\\engraving\\engraving_qml_qmltyperegistrations.cpp\n")
+
   // Renamed cc-<hash>.bat where only --foreign-types removes unused muse_update_metatypes.json.
   writeTestFile(t, filepath.Join(prevDir, "cc-1111aaaa.bat"), "qmltyperegistrar.exe --foreign-types=qt6muse_ui_relwithdebinfo_metatypes.json,qt6muse_update_relwithdebinfo_metatypes.json -o engraving_qml_qmltyperegistrations.cpp\ntype nul > _fbuild_dummy/cc-1111aaaa.fbuild-cc-out\n")
   writeTestFile(t, filepath.Join(curDir, "cc-2222bbbb.bat"), "qmltyperegistrar.exe --foreign-types=qt6muse_ui_relwithdebinfo_metatypes.json -o engraving_qml_qmltyperegistrations.cpp\ntype nul > _fbuild_dummy/cc-2222bbbb.fbuild-cc-out\n")

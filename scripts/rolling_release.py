@@ -208,12 +208,25 @@ def cmd_publish(args: argparse.Namespace) -> int:
     ensure_release_exists(args.repo, args.tag, args.title, new_body)
 
     upload_files = [path for _, path in asset_pairs]
-    res = _run_gh(
-        ["gh", "release", "upload", args.tag, *upload_files, "--repo", args.repo, "--clobber"],
-        check=False,
-    )
-    if res.returncode != 0:
-        print(f"::error::gh release upload failed: {res.stderr.strip()}", file=sys.stderr)
+    upload_ok = False
+    last_err = ""
+    for attempt in range(1, 4):
+        try:
+            res = subprocess.run(
+                ["gh", "release", "upload", args.tag, *upload_files, "--repo", args.repo, "--clobber"],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if res.returncode == 0:
+                upload_ok = True
+                break
+            last_err = res.stderr.strip() or f"exit code {res.returncode}"
+        except subprocess.TimeoutExpired:
+            last_err = "timed out after 90s"
+        print(f"::warning::gh release upload attempt {attempt}/3 failed ({last_err}); retrying...", flush=True)
+    if not upload_ok:
+        print(f"::error::gh release upload failed after 3 attempts: {last_err}", file=sys.stderr)
         return 1
 
     # Re-fetch body before editing so concurrent updates from other jobs are not clobbered.

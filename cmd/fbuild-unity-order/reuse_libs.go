@@ -145,7 +145,6 @@ func buildReusePlan(
   includeScanCache := make(map[string]string)
   fileContentCache := make(map[string]bool)
   objRejectCache := make(map[string]string)
-  firstBatDiag := ""
 
   isFileContentTainted := func(filePath string) bool {
     if len(taintedHeaders) == 0 && changedMacroRe == nil {
@@ -242,12 +241,8 @@ func buildReusePlan(
             if !strings.Contains(bat.contentLow, baseLow) {
               continue
             }
-            eq, diag := isEquivalentBatchInPrev(bat, baseLow, prevBuildDir, prevDisk, prevBatCache)
-            if eq {
+            if eq, _ := isEquivalentBatchInPrev(bat, baseLow, prevBuildDir, prevDisk, prevBatCache); eq {
               continue
-            }
-            if firstBatDiag == "" && diag != "" {
-              firstBatDiag = baseLow + " (" + bat.relSlash + "): " + diag
             }
             reason := "changedBat:" + pathBase(rel)
             includeScanCache[normKey] = reason
@@ -501,9 +496,6 @@ func buildReusePlan(
     }
   }
 
-  if firstBatDiag != "" {
-    fmt.Printf("fbuild-unity-order: reuse batch diff sample: %s\n", firstBatDiag)
-  }
   plan.rejectSummary = formatRejectSummary(rejectCounts, rejectSamples, execRejectCounts)
   return plan, nil
 }
@@ -979,6 +971,9 @@ func collectChangedBatchFiles(curBuildDir string, changedGenRel map[string]bool)
       return nil
     }
     lowName := strings.ToLower(name)
+    if lowName == "clean.bat" {
+      return nil
+    }
     if !strings.HasSuffix(lowName, ".bat") && !strings.HasSuffix(lowName, ".cmd") {
       return nil
     }
@@ -1024,6 +1019,9 @@ func isEquivalentBatchInPrev(
           continue
         }
         lowName := strings.ToLower(ent.Name())
+        if lowName == "clean.bat" {
+          continue
+        }
         if !strings.HasSuffix(lowName, ".bat") && !strings.HasSuffix(lowName, ".cmd") {
           continue
         }
