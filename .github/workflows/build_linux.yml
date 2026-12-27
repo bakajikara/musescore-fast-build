@@ -2430,3 +2430,42 @@ jobs:
         with:
           path: ${{ env.APT_CACHE_DIR }}
           key: apt-linux-ubuntu2404-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Clean up superseded caches
+        if: always() && steps.elect.outputs.is_primary == 'true' && (steps.cache-prep.outputs.save_fbuild_rel == 'true' || steps.cache-prep.outputs.save_fbuild_rel_delta == 'true' || steps.cache-prep.outputs.save_fbuild_dbg == 'true' || steps.cache-prep.outputs.save_fbuild_dbg_delta == 'true' || steps.cache-prep.outputs.save_meta == 'true' || env.APT_CACHE_UPDATED == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CACHES=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --paginate \
+            | jq -s 'map(.actions_caches) | add // []')
+
+          # Keep only the newest entry per (cache_type, qt_version, branch_slug) and apt archive group.
+          DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
+            [
+              (
+                map(select(.key | test("^(fbuild-linux-qt[^-]+-(?:rel|rel-delta|dbg|dbg-delta)|meta-linux-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{14}$")))
+                | map(. + { group: (.key | sub("-[0-9a-f]{12}-[0-9]{14}$"; "")) })
+                | group_by(.group)
+                | map(sort_by(.created_at) | .[:-1])
+                | add // []
+              ),
+              (
+                map(select(.key | test("^apt-linux-ubuntu2404-[0-9]+-[0-9]+$")))
+                | sort_by(.created_at) | .[:-1]
+              )
+            ] | add // [] | .[].id
+          ' | tr -d '\r')
+
+          if [ -z "$DELETE_IDS" ]; then
+            echo "No superseded Linux caches to delete."
+            exit 0
+          fi
+
+          DELETED=0
+          for id in $DELETE_IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" >/dev/null || true
+            DELETED=$((DELETED + 1))
+          done
+          echo "Deleted ${DELETED} superseded Linux cache entries."
