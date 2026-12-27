@@ -29,8 +29,8 @@ jobs:
     with:
       repository: musescore/MuseScore
       ref: main
-      windows_portable: true
       windows_x64: true
+      windows_portable: true
       nodes: "20"
       coordinators: "8"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
