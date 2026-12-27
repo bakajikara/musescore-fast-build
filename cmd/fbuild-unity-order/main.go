@@ -360,6 +360,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
 
   // Write each unity source file in the exact UnityInputFiles order emitted by CMake.
   expandedByName := make(map[string][]string, len(unities))
+  unityFileWeight := make(map[string]int, len(unities))
   unityHasTestEnv := make(map[string]bool)
   writtenCount := 0
   isolatedVolatile := 0
@@ -375,6 +376,10 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
       return rewriteResult{}, fmt.Errorf("materialize Unity(%s): %w", name, err)
     }
     expandedByName[name] = expanded
+    includedCount := len(spec.inputFiles) - len(spec.excludedFiles) - isolated
+    if len(expanded) > 0 && includedCount > 1 {
+      unityFileWeight[expanded[0]] = includedCount
+    }
     if wrote {
       writtenCount++
     }
@@ -463,7 +468,7 @@ func rewriteBFFWithOptions(content string, bffDir string, opts rewriteOptions) (
   var plan shardPlan
   if shardCount > 1 {
     var err error
-    plan, err = buildShardPlan(afterPass2, graph, shardCount, shardIndex, opts.shardWeights)
+    plan, err = buildShardPlan(afterPass2, graph, shardCount, shardIndex, opts.shardWeights, unityFileWeight)
     if err != nil {
       return rewriteResult{}, err
     }
@@ -1957,6 +1962,7 @@ func buildShardPlan(
   shardCount int,
   shardIndex int,
   shardWeights []float64,
+  unityFileWeight map[string]int,
 ) (shardPlan, error) {
   objListFileCount := make(map[string]int)
   var objListOrder []string
@@ -1979,7 +1985,15 @@ func buildShardPlan(
       if _, exists := objListFileCount[name]; !exists {
         objListOrder = append(objListOrder, name)
       }
-      objListFileCount[name] = len(files)
+      weightedCount := 0
+      for _, f := range files {
+        if w := unityFileWeight[f]; w > 1 {
+          weightedCount += w
+        } else {
+          weightedCount++
+        }
+      }
+      objListFileCount[name] = weightedCount
       i = blockEnd + 1
       continue
     }

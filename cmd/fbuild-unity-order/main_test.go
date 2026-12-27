@@ -1514,6 +1514,81 @@ func TestRewriteBFFShardingPinsHeaviestLibraryToPrimary(t *testing.T) {
   }
 }
 
+func TestRewriteBFFShardingWeightsUnityByOriginalSourceCount(t *testing.T) {
+  tmpDir := t.TempDir()
+  unityDir := filepath.ToSlash(filepath.Join(tmpDir, "unity"))
+
+  // engraving has only 1 materialized Unity TU, but it bundles 8 C++ sources,
+  // so it must outweigh non-unity libC (4 C sources) and be pinned to Primary.
+  input := strings.Join([]string{
+    "  Unity( 'engraving_unity' )",
+    "  {",
+    "    .UnityOutputPath = '" + unityDir + "'",
+    "    .UnityOutputPattern = 'engraving_u0.cxx'",
+    "    .UnityInputFiles = { '/s/e1.cpp', '/s/e2.cpp', '/s/e3.cpp', '/s/e4.cpp', '/s/e5.cpp', '/s/e6.cpp', '/s/e7.cpp', '/s/e8.cpp' }",
+    "  }",
+    "  ObjectList( 'engraving_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/engraving'",
+    "    .CompilerInputUnity = { 'engraving_unity' }",
+    "  }",
+    "  Library( 'engraving' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'engraving_objs' }",
+    "    .LibrarianOutput = '/b/engraving/libengraving.a'",
+    "  }",
+    "  ObjectList( 'thirdparty_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/tp'",
+    "    .CompilerInputFiles = { '/s/c1.c', '/s/c2.c', '/s/c3.c', '/s/c4.c' }",
+    "  }",
+    "  Library( 'thirdparty' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'thirdparty_objs' }",
+    "    .LibrarianOutput = '/b/tp/libthirdparty.a'",
+    "  }",
+    "  ObjectList( 'other_objs' )",
+    "  {",
+    "    .CompilerOutputPath = '/b/other'",
+    "    .CompilerInputFiles = { '/s/o1.c', '/s/o2.c' }",
+    "  }",
+    "  Library( 'other' )",
+    "  {",
+    "    .LibrarianAdditionalInputs = { 'other_objs' }",
+    "    .LibrarianOutput = '/b/other/libother.a'",
+    "  }",
+    "  Executable( 'mscore' )",
+    "  {",
+    "    .Libraries = { 'engraving', 'thirdparty', 'other' }",
+    "  }",
+    "  Alias( 'all' )",
+    "  {",
+    "    .Targets = { 'engraving', 'thirdparty', 'other', 'mscore' }",
+    "  }",
+    "",
+  }, "\n")
+
+  res, err := rewriteBFFWithOptions(input, tmpDir, rewriteOptions{
+    decoupleCompileLibs: true,
+    shardCount:          3,
+    shardIndex:          1,
+    shardWeights:        []float64{10.0, 10.0, 10.0},
+  })
+  if err != nil {
+    t.Fatalf("rewriteBFFWithOptions failed: %v", err)
+  }
+
+  hasEngraving := false
+  for _, lib := range res.shardLibs {
+    if lib == "engraving" {
+      hasEngraving = true
+    }
+  }
+  if !hasEngraving {
+    t.Fatalf("expected Unity library 'engraving' to outweigh non-unity 'thirdparty' and stay on Primary, got shardLibs=%v", res.shardLibs)
+  }
+}
+
 
 
 
