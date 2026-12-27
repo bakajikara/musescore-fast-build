@@ -52,7 +52,7 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 ## 5. Deterministic Qt `rcc` timestamps (`SOURCE_DATE_EPOCH`)
 
 - **Where**:
-  - `.github/workflows/build.yml` (`env.SOURCE_DATE_EPOCH: "1700000000"`)
+  - `.github/workflows/build_windows.yml` (`env.SOURCE_DATE_EPOCH: "1700000000"`)
 - **What**:
   - Fixes `SOURCE_DATE_EPOCH` globally for the workflow.
 - **Why**:
@@ -60,13 +60,14 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 - **When removable**:
   - If upstream sets `SOURCE_DATE_EPOCH` or passes deterministic flags to `rcc` by default.
 
-## 6. Upstream `install-qt-action` pinning & `build.bat` quote normalization
+## 6. Upstream `install-qt-action` pinning & `ninja_build.sh` / `build.bat` shim
 
 - **Where**:
-  - `.github/workflows/build.yml` (`aqtsource` / `py7zrversion` on `jurplel/install-qt-action@v4`)
-  - `scripts/upstream_cmake_configure.py` (`_normalize_define_arg`)
+  - `.github/workflows/build_windows.yml` (`aqtsource` / `py7zrversion` on `jurplel/install-qt-action@v4`)
+  - `scripts/upstream_cmake_configure.py` (`rewrite_cmake_args`, `_normalize_define_arg`)
 - **What**:
   - Pins `aqtsource` and `py7zrversion` to git URLs matching upstream `build_windows.yml` (`aqtinstall#1000`).
-  - Strips literal outer `"` characters from `-DKEY="VAL"` arguments produced by `cmd.exe` `SET VAR="ON"` lines in upstream `buildscripts/ci/windows/build.bat` before passing them to Python `subprocess.run`.
+  - Rewrites `-GNinja` to `-G FASTBuild` and strips literal outer `"` characters from `-DKEY="VAL"` arguments produced by `cmd.exe` `SET VAR="ON"` lines in upstream `buildscripts/ci/windows/build.bat`.
 - **When removable**:
-  - `aqtsource`/`py7zrversion` can be removed once upstream `build_windows.yml` drops them; `_normalize_define_arg` is harmless to keep permanently.
+  - `aqtsource`/`py7zrversion` can be removed once upstream `build_windows.yml` drops them.
+  - Once upstream `musescore/MuseScore#36224` (CMake Presets) merges and removes `ninja_build.sh`, replace the `-GNinja` rewrite path in `scripts/upstream_cmake_configure.py` with `CMakeUserPresets.json` inheritance and remove the legacy `ninja_build.sh` handling cleanly.

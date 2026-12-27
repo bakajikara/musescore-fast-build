@@ -19,6 +19,7 @@ SKIP_TOP_DIRS = {
     "build.release",
     "build.install",
     "build.artifacts",
+    "out",
     "dev-docs",
 }
 
@@ -58,6 +59,7 @@ def _is_config_file(rel_posix: str, filename: str) -> bool:
     if low == "cmakelists.txt":
         return True
     if rel_low in (
+        "cmakepresets.json",
         "ninja_build.sh",
         "buildscripts/ci/windows/build.bat",
         "buildscripts/ci/windows/setup.bat",

@@ -565,9 +565,10 @@ def detect_leader_via_github_api(total_nodes: int) -> dict[str, Any] | None:
     }
     for job in data.get("jobs") or []:
         name = str(job.get("name") or "")
-        if not name.startswith("node (") or not name.endswith(f"/{total_nodes})"):
+        base_name = name.rsplit(" / ", 1)[-1]
+        if not base_name.startswith("node (") or not base_name.endswith(f"/{total_nodes})"):
             continue
-        inner = name[len("node ("):-len(f"/{total_nodes})")]
+        inner = base_name[len("node (") : -len(f"/{total_nodes})")]
         if not inner.isdigit():
             continue
         for step in job.get("steps") or []:

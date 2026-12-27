@@ -165,8 +165,8 @@ class SyncState:
     def __init__(
         self,
         expected_shards: int,
-        libs_done_file: str,
-        cache_done_file: str,
+        libs_done_file: str = "",
+        cache_done_file: str = "",
     ) -> None:
         self._lock = threading.Lock()
         self.expected_shards = max(0, int(expected_shards))
@@ -180,6 +180,15 @@ class SyncState:
                 write_marker(self.libs_done_file, {"shards": {}})
             if self.cache_done_file:
                 write_marker(self.cache_done_file, {"shards": {}})
+        self.done = False
+
+    def mark_done(self) -> None:
+        with self._lock:
+            self.done = True
+
+    def is_done(self) -> bool:
+        with self._lock:
+            return self.done
 
     def record_libs(self, shard: int, files: int, total_bytes: int) -> tuple[int, bool]:
         with self._lock:
@@ -228,6 +237,9 @@ def start_sync_server(
             if parsed.path == "/health":
                 self._send_json(200, {"ok": True})
                 return
+            if parsed.path == "/status":
+                self._send_json(200, {"ok": True, "done": state.is_done()})
+                return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
@@ -235,7 +247,13 @@ def start_sync_server(
             params = urllib.parse.parse_qs(parsed.query)
             content_length = int(self.headers.get("Content-Length") or "0")
 
+            if parsed.path == "/mark-done":
+                state.mark_done()
+                self._send_json(200, {"ok": True, "done": True})
+                return
+
             if parsed.path == "/shutdown":
+                state.mark_done()
                 self._send_json(200, {"ok": True})
                 shutdown_flag.set()
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -540,7 +558,8 @@ def check_failed_secondary_jobs(secondary_job_names: list[str]) -> str | None:
     wanted = set(secondary_job_names)
     for job in data.get("jobs") or []:
         name = str(job.get("name") or "")
-        if name not in wanted:
+        base_name = name.rsplit(" / ", 1)[-1]
+        if name not in wanted and base_name not in wanted:
             continue
         if job.get("status") == "completed" and job.get("conclusion") != "success":
             return f"Secondary coordinator job '{name}' ended with conclusion={job.get('conclusion')}"
@@ -600,6 +619,18 @@ def wait_for_server_ready(port: int, timeout_sec: float = 15.0) -> bool:
     return False
 
 
+def send_mark_done(port: int) -> None:
+    """Notify the local Primary control server that compilation is complete."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    try:
+        conn.request("POST", "/mark-done", body=b"", headers={"Content-Length": "0"})
+        conn.getresponse().read()
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
 def send_shutdown(port: int) -> None:
     """Ask the local Primary sync receiver to shut down cleanly."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
@@ -612,14 +643,154 @@ def send_shutdown(port: int) -> None:
         conn.close()
 
 
+def query_primary_status(primary_ip: str, port: int, timeout_sec: float = 1.5) -> dict[str, Any] | None:
+    """Query GET /status on Primary's control port; return None when unreachable."""
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(primary_ip, port, timeout=timeout_sec)
+        conn.request("GET", "/status")
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status == 200:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return None
+
+
+def check_github_build_done(job_name: str, step_name: str) -> str:
+    """Fallback GitHub API check when Primary's control port has not been seen yet."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    if not repo or not run_id or not attempt or not shutil.which("gh"):
+        return "running"
+    try:
+        out = subprocess.check_output(
+            [
+                "gh",
+                "api",
+                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        data = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "api_error"
+
+    jobs = data.get("jobs") or []
+    if job_name == "__ALL_COORDINATORS__":
+        nodes = [j for j in jobs if str(j.get("name") or "").rsplit(" / ", 1)[-1].startswith("node (")]
+        for j in nodes:
+            for s in j.get("steps") or []:
+                if s.get("name") in ("Generate PortableApps launcher", "Prepare caches and write summary"):
+                    if s.get("status") in ("in_progress", "completed") and s.get("conclusion") != "skipped":
+                        return "done:primary_post"
+        coords = []
+        for j in nodes:
+            steps = j.get("steps") or []
+            is_coord = any(
+                s.get("name") in ("Restore Qt cache", "Prepare workspace and tools", step_name)
+                and s.get("conclusion") != "skipped"
+                and s.get("status") in ("in_progress", "completed")
+                for s in steps
+            )
+            if is_coord:
+                coords.append(j)
+        if coords:
+            active = [
+                j
+                for j in coords
+                if j.get("status") != "completed"
+                and not any(s.get("name") == step_name and s.get("status") == "completed" for s in (j.get("steps") or []))
+            ]
+            if not active:
+                return "done:all_coords"
+        return "running"
+
+    matched = None
+    for j in jobs:
+        name = str(j.get("name") or "")
+        base_name = name.rsplit(" / ", 1)[-1]
+        if name == job_name or base_name == job_name:
+            matched = j
+            break
+    if matched is None:
+        return "pending"
+    if matched.get("status") == "completed":
+        return f"done:job:{matched.get('conclusion') or 'unknown'}"
+    for s in matched.get("steps") or []:
+        if s.get("name") == step_name and s.get("status") == "completed":
+            return "done:step"
+    return "running"
+
+
+def wait_for_primary_done(
+    primary_ip: str,
+    port: int,
+    build_job_name: str = "",
+    build_step_name: str = "Configure and build with FASTBuild",
+    poll_sec: float = 1.0,
+    api_poll_sec: float = 10.0,
+    timeout_sec: float = 3600.0,
+) -> str:
+    """Wait until Primary signals build completion on control port, falling back to GitHub API."""
+    start = time.monotonic()
+    deadline = start + timeout_sec
+    seen_server = False
+    last_api_check = 0.0
+
+    while time.monotonic() < deadline:
+        if primary_ip:
+            status = query_primary_status(primary_ip, port)
+            if status is not None:
+                if not seen_server:
+                    seen_server = True
+                    print(f"Connected to Primary control server at {primary_ip}:{port}", flush=True)
+                if status.get("done"):
+                    return "done:control_done"
+            elif seen_server:
+                return "done:control_closed"
+
+        now = time.monotonic()
+        if not seen_server and build_job_name and (now - last_api_check) >= api_poll_sec:
+            last_api_check = now
+            state = check_github_build_done(build_job_name, build_step_name)
+            if state.startswith("done:"):
+                return state
+
+        time.sleep(poll_sec)
+
+    return "done:timeout"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sharded FASTBuild library and cache sync helper")
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["receive", "wait-ready", "send-libs", "snapshot-cache", "send-cache", "wait", "shutdown"],
+        choices=[
+            "receive",
+            "wait-ready",
+            "send-libs",
+            "snapshot-cache",
+            "send-cache",
+            "wait",
+            "mark-done",
+            "wait-done",
+            "shutdown",
+        ],
     )
-    parser.add_argument("--port", type=int, default=31264)
+    parser.add_argument("--port", type=int, default=31265)
     parser.add_argument("--primary-ip", default="")
     parser.add_argument("--shard", type=int, default=1)
     parser.add_argument("--expected-shards", type=int, default=0)
@@ -633,6 +804,8 @@ def main() -> int:
     parser.add_argument("--cache-done-file", default="")
     parser.add_argument("--done-file", default="")
     parser.add_argument("--secondary-jobs", default="")
+    parser.add_argument("--build-job-name", default="")
+    parser.add_argument("--build-step-name", default="Configure and build with FASTBuild")
     parser.add_argument("--timeout", type=float, default=900.0)
     args = parser.parse_args()
 
@@ -715,6 +888,21 @@ def main() -> int:
         if not ok:
             print(f"::error::Timed out after {args.timeout:.0f}s waiting for {args.done_file}", file=sys.stderr)
             return 1
+        return 0
+
+    if args.mode == "mark-done":
+        send_mark_done(args.port)
+        return 0
+
+    if args.mode == "wait-done":
+        reason = wait_for_primary_done(
+            primary_ip=args.primary_ip,
+            port=args.port,
+            build_job_name=args.build_job_name,
+            build_step_name=args.build_step_name,
+            timeout_sec=args.timeout,
+        )
+        print(f"Primary build finished ({reason}); exiting wait-done.", flush=True)
         return 0
 
     if args.mode == "shutdown":

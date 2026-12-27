@@ -200,18 +200,22 @@ def _run_direct_fallback(
     revision: str,
     cache_path: str,
     linker_path: str,
+    target: str = "windows_portable",
 ) -> int:
     """Fallback direct FASTBuild CMake configure when upstream build.bat is unavailable."""
     build_dir = os.path.join(repo_dir, "build.release")
     os.makedirs(build_dir, exist_ok=True)
+    is_portable = target == "windows_portable"
+    install_prefix = "../build.install/App/MuseScore" if is_portable else "../build.install"
+    build_config = "app-portable" if is_portable else "app"
     cmd = [
         real_cmake,
         "..",
         "-G",
         "FASTBuild",
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-        "-DCMAKE_INSTALL_PREFIX=../build.install/App/MuseScore",
-        "-DMUSESCORE_BUILD_CONFIGURATION=app-portable",
+        f"-DCMAKE_INSTALL_PREFIX={install_prefix}",
+        f"-DMUSESCORE_BUILD_CONFIGURATION={build_config}",
         "-DMUSE_APP_BUILD_MODE=dev",
         f"-DCMAKE_BUILD_NUMBER={build_number}",
         f"-DMUSESCORE_REVISION={revision}",
@@ -240,7 +244,10 @@ def _run_direct_fallback(
     if linker_path:
         cmd.append(f"-DCMAKE_LINKER={linker_path}")
         cmd.append("-DCMAKE_EXE_LINKER_FLAGS=/MANIFESTUAC:NO")
-    print("Upstream build.bat not found; running direct FASTBuild CMake configure fallback.", flush=True)
+    print(
+        f"Upstream build.bat not found; running direct FASTBuild CMake configure fallback ({target}).",
+        flush=True,
+    )
     res = subprocess.run(cmd, cwd=build_dir)
     return res.returncode
 
@@ -264,6 +271,22 @@ def cmd_shim_cmake(args: argparse.Namespace, forwarded: list[str]) -> int:
     return res.returncode
 
 
+def build_upstream_windows_cmd(target: str, build_number: str) -> list[str]:
+    """Build the upstream buildscripts\\ci\\windows\\build.bat command line for a Windows target."""
+    portable_flag = "ON" if target == "windows_portable" else "OFF"
+    return [
+        "cmd",
+        "/c",
+        "buildscripts\\ci\\windows\\build.bat",
+        "--portable",
+        portable_flag,
+        "-n",
+        build_number,
+        "--debug_info",
+        "OFF",
+    ]
+
+
 def cmd_configure(args: argparse.Namespace) -> int:
     """Run upstream buildscripts/ci/windows/build.bat under a BASH_ENV FASTBuild configure shim."""
     repo_dir = os.path.abspath(args.repo_dir)
@@ -281,6 +304,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
             revision=args.revision,
             cache_path=args.cache_path,
             linker_path=args.linker,
+            target=args.target,
         )
 
     with tempfile.TemporaryDirectory(prefix="fb-cmake-shim-") as tmp_dir:
@@ -301,17 +325,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         env["BASH_ENV"] = _to_bash_path(bash_env_path)
         env["CMAKE_GENERATOR"] = "FASTBuild"
 
-        cmd = [
-            "cmd",
-            "/c",
-            "buildscripts\\ci\\windows\\build.bat",
-            "--portable",
-            "ON",
-            "-n",
-            args.build_number,
-            "--debug_info",
-            "OFF",
-        ]
+        cmd = build_upstream_windows_cmd(args.target, args.build_number)
         print(f"Running upstream build script under FASTBuild configure shim: {' '.join(cmd)}", flush=True)
         res = subprocess.run(cmd, cwd=repo_dir, env=env)
         if res.returncode != 0:
@@ -341,6 +355,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
 
     parser = argparse.ArgumentParser(description="Inherit upstream MuseScore CMake flags for FASTBuild.")
     parser.add_argument("--mode", required=True, choices=["configure", "shim-cmake"])
+    parser.add_argument("--target", default="windows_portable", choices=["windows_portable", "windows_x64"])
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--real-cmake", default="")
     parser.add_argument("--marker-file", default="")

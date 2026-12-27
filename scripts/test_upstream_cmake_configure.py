@@ -129,6 +129,13 @@ ninja install
             self.assertIn("-DCMAKE_LINKER=C:/Program Files/LLVM/bin/lld-link.exe", captured)
             self.assertIn("-DCMAKE_EXE_LINKER_FLAGS=/MANIFESTUAC:NO", captured)
 
+    def test_build_upstream_windows_cmd_switches_portable_flag(self) -> None:
+        portable_cmd = ucc.build_upstream_windows_cmd("windows_portable", "261227063")
+        x64_cmd = ucc.build_upstream_windows_cmd("windows_x64", "261227063")
+        self.assertEqual(portable_cmd[portable_cmd.index("--portable") + 1], "ON")
+        self.assertEqual(x64_cmd[x64_cmd.index("--portable") + 1], "OFF")
+        self.assertEqual(x64_cmd[x64_cmd.index("-n") + 1], "261227063")
+
 
 if __name__ == "__main__":
     unittest.main()

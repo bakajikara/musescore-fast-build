@@ -1,0 +1,38 @@
+name: "Scheduled: Daily Warmup"
+run-name: "${{ format('Daily Warmup: musescore/MuseScore@main{0}', inputs.force_rebuild && ' (forced)' || '') }}"
+
+on:
+  schedule:
+    # Daily at 09:37 JST (00:37 UTC), past the 00:00 UTC rush and after EU/US commits settle
+    - cron: "37 0 * * *"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild even if main SHA and rolling release are already up to date"
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: scheduled-daily-warmup
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows
+    uses: ./.github/workflows/build_windows.yml
+    secrets: inherit
+    with:
+      repository: musescore/MuseScore
+      ref: main
+      windows_portable: true
+      windows_x64: true
+      nodes: "20"
+      coordinators: "8"
+      skip_if_unchanged: ${{ inputs.force_rebuild != true }}
+      publish_release: true
+      release_tag: nightly

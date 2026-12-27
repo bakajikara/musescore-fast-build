@@ -125,6 +125,41 @@ class TestShardSync(unittest.TestCase):
                 shard_sync.send_shutdown(port)
                 server.server_close()
 
+    def test_wait_for_primary_done_via_control_port(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            port = _free_tcp_port()
+            state = shard_sync.SyncState(expected_shards=0)
+            server = shard_sync.start_sync_server(
+                port=port,
+                build_dir=tmp,
+                fbuild_cache_dir=tmp,
+                qmlcache_dir=tmp,
+                state=state,
+            )
+            try:
+                status0 = shard_sync.query_primary_status("127.0.0.1", port)
+                self.assertEqual(status0, {"ok": True, "done": False})
+
+                def signal_later() -> None:
+                    shard_sync.time.sleep(0.15)
+                    shard_sync.send_mark_done(port)
+
+                t = threading.Thread(target=signal_later, daemon=True)
+                t.start()
+                reason = shard_sync.wait_for_primary_done(
+                    primary_ip="127.0.0.1",
+                    port=port,
+                    poll_sec=0.05,
+                    timeout_sec=5.0,
+                )
+                t.join(timeout=2.0)
+                self.assertEqual(reason, "done:control_done")
+            finally:
+                shard_sync.send_shutdown(port)
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

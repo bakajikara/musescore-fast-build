@@ -1,10 +1,7 @@
-name: Windows Portable Build
-run-name: "${{ github.event_name == 'schedule' && 'Warmup: musescore/MuseScore@main' || format('{0}@{1} ({2}n/K{3}{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref, inputs.nodes || '20', inputs.coordinators || '8', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+name: "Build: Windows"
+run-name: "${{ format('Windows: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', inputs.windows_portable && inputs.windows_x64 && 'portable+x64' || (inputs.windows_x64 && 'x64' || 'portable'), inputs.nodes || '20', inputs.coordinators || '8', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
-  schedule:
-    # Daily at 09:37 JST (00:37 UTC), past the 00:00 UTC rush and after EU/US commits settle
-    - cron: "37 0 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -16,6 +13,16 @@ on:
         description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
         type: string
         default: ""
+        required: false
+      windows_portable:
+        description: "Build windows_portable (PortableApps ZIP)"
+        type: boolean
+        default: true
+        required: false
+      windows_x64:
+        description: "Build windows_x64 (standalone x64 package)"
+        type: boolean
+        default: false
         required: false
       nodes:
         description: "Total Windows runners (falls back to 1 without Tailscale secrets)"
@@ -39,8 +46,8 @@ on:
         options:
           - "8"
           - "6"
-          - "4"
           - "5"
+          - "4"
           - "3"
           - "2"
           - "1"
@@ -65,14 +72,81 @@ on:
         type: boolean
         default: false
         required: false
+  workflow_call:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to build"
+        type: string
+        default: "main"
+        required: false
+      repository:
+        description: "MuseScore repository (owner/repo; blank = <owner>/MuseScore)"
+        type: string
+        default: ""
+        required: false
+      windows_portable:
+        description: "Build windows_portable"
+        type: boolean
+        default: true
+        required: false
+      windows_x64:
+        description: "Build windows_x64"
+        type: boolean
+        default: false
+        required: false
+      nodes:
+        description: "Total Windows runners"
+        type: string
+        default: "20"
+        required: false
+      coordinators:
+        description: "Number of sharded FASTBuild coordinators (K)"
+        type: string
+        default: "8"
+        required: false
+      base_ref:
+        description: "Fallback cache base branch"
+        type: string
+        default: ""
+        required: false
+      qt_version:
+        description: "Override Qt version"
+        type: string
+        default: ""
+        required: false
+      clean_cache:
+        description: "Skip restoring all caches"
+        type: boolean
+        default: false
+        required: false
+      skip_fbuild_cache:
+        description: "Skip restoring FASTBuild C++ object cache only"
+        type: boolean
+        default: false
+        required: false
+      skip_if_unchanged:
+        description: "Skip build when main cache and rolling release already match target SHA (< 5d old)"
+        type: boolean
+        default: false
+        required: false
+      publish_release:
+        description: "Publish built ZIPs to the rolling pre-release instead of Actions artifacts"
+        type: boolean
+        default: false
+        required: false
+      release_tag:
+        description: "Rolling pre-release tag name"
+        type: string
+        default: "nightly"
+        required: false
 
 permissions:
-  contents: read
+  contents: write
   actions: write
 
 concurrency:
-  group: ${{ github.event_name == 'schedule' && 'warmup-main' || format('build-{0}-{1}', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref) }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  group: ${{ format('build-win-{0}-{1}-{2}', github.event_name, inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main') }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
   QT_BASE_DIR: D:\a\Qt
@@ -87,6 +161,7 @@ env:
   FASTBUILD_TEMP_PATH: D:\a\.fbtmp
   FASTBUILD_VERSION: "1.21"
   FASTBUILD_PORT: "31264"
+  CONTROL_PORT: "31265"
   SOURCE_DATE_EPOCH: "1700000000"
 
 jobs:
@@ -96,6 +171,13 @@ jobs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       is_warmup: ${{ steps.resolve.outputs.is_warmup }}
       is_base_branch: ${{ steps.resolve.outputs.is_base_branch }}
+      publish_release: ${{ steps.resolve.outputs.publish_release }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      build_windows_portable: ${{ steps.resolve.outputs.build_windows_portable }}
+      build_windows_x64: ${{ steps.resolve.outputs.build_windows_x64 }}
+      primary_target: ${{ steps.resolve.outputs.primary_target }}
+      secondary_target: ${{ steps.resolve.outputs.secondary_target }}
+      targets_csv: ${{ steps.resolve.outputs.targets_csv }}
       repository: ${{ steps.resolve.outputs.repository }}
       ref: ${{ steps.resolve.outputs.ref }}
       commit_sha: ${{ steps.resolve.outputs.commit_sha }}
@@ -114,38 +196,67 @@ jobs:
       worker_count: ${{ steps.resolve.outputs.worker_count }}
       node_matrix: ${{ steps.resolve.outputs.node_matrix }}
     steps:
-      - name: Resolve target ref, Qt version, and warmup necessity
+      - name: Resolve target ref, Qt version, and build targets
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_REPO: ${{ inputs.repository }}
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_PORTABLE: ${{ inputs.windows_portable }}
+          INPUT_X64: ${{ inputs.windows_x64 }}
           INPUT_NODES: ${{ inputs.nodes }}
           INPUT_COORDINATORS: ${{ inputs.coordinators }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
+          INPUT_SKIP_IF_UNCHANGED: ${{ inputs.skip_if_unchanged }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           HAS_TAILSCALE: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
         run: |
           set -euo pipefail
 
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            IS_WARMUP="true"
-            TARGET_REPO="musescore/MuseScore"
-            TARGET_REF="main"
-            REQUESTED_NODES="20"
-            REQUESTED_COORDS="8"
-          else
-            IS_WARMUP="false"
-            if [ -n "$INPUT_REPO" ]; then
-              TARGET_REPO="$INPUT_REPO"
-            else
-              TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
-            fi
-            TARGET_REF="$INPUT_REF"
-            REQUESTED_NODES="${INPUT_NODES:-20}"
-            REQUESTED_COORDS="${INPUT_COORDINATORS:-8}"
+          BUILD_PORTABLE="false"
+          if [ "$INPUT_PORTABLE" = "true" ]; then
+            BUILD_PORTABLE="true"
           fi
+          BUILD_X64="false"
+          if [ "$INPUT_X64" = "true" ]; then
+            BUILD_X64="true"
+          fi
+          if [ "$BUILD_PORTABLE" != "true" ] && [ "$BUILD_X64" != "true" ]; then
+            echo "::error::Select at least one Windows target (windows_portable or windows_x64)."
+            exit 1
+          fi
+
+          TARGETS_LIST=()
+          if [ "$BUILD_PORTABLE" = "true" ]; then
+            TARGETS_LIST+=("windows_portable")
+          fi
+          if [ "$BUILD_X64" = "true" ]; then
+            TARGETS_LIST+=("windows_x64")
+          fi
+          PRIMARY_TARGET="${TARGETS_LIST[0]}"
+          SECONDARY_TARGET="${TARGETS_LIST[1]:-}"
+          TARGETS_CSV=$(IFS=,; echo "${TARGETS_LIST[*]}")
+
+          IS_WARMUP="false"
+          if [ "$INPUT_SKIP_IF_UNCHANGED" = "true" ]; then
+            IS_WARMUP="true"
+          fi
+          PUBLISH_RELEASE="false"
+          if [ "$INPUT_PUBLISH_RELEASE" = "true" ]; then
+            PUBLISH_RELEASE="true"
+          fi
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-nightly}"
+
+          if [ -n "$INPUT_REPO" ]; then
+            TARGET_REPO="$INPUT_REPO"
+          else
+            TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
+          fi
+          TARGET_REF="${INPUT_REF:-main}"
+          REQUESTED_NODES="${INPUT_NODES:-20}"
+          REQUESTED_COORDS="${INPUT_COORDINATORS:-8}"
 
           RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
           BUILD_NUMBER="${RAW_BUILD_NUM:0:9}"
@@ -373,7 +484,7 @@ jobs:
 
           SHOULD_BUILD="true"
           if [ "$IS_WARMUP" = "true" ]; then
-            PREFIX="fbuild-win-qt${QT_VERSION}-std-main-"
+            PREFIX="fbuild-win-qt${QT_VERSION}-std-${BASE_REF}-"
             LATEST_CACHE=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --paginate \
               | jq -s --arg prefix "$PREFIX" '
                   map(.actions_caches) | add // []
@@ -381,22 +492,40 @@ jobs:
                   | sort_by(.created_at) | last // empty
                 ')
 
+            CACHE_FRESH="false"
+            AGE_DAYS="999"
+            CACHE_KEY=""
             if [ -n "$LATEST_CACHE" ]; then
               CACHE_KEY=$(printf '%s' "$LATEST_CACHE" | jq -r '.key')
               CACHE_CREATED=$(printf '%s' "$LATEST_CACHE" | jq -r '.created_at')
               NOW_EPOCH=$(date -u +%s)
               CACHE_EPOCH=$(date -u -d "$CACHE_CREATED" +%s)
               AGE_DAYS=$(( (NOW_EPOCH - CACHE_EPOCH) / 86400 ))
-
               if [[ "$CACHE_KEY" == "${PREFIX}${SHORT_SHA}-"* ]] && [ "$AGE_DAYS" -lt 5 ]; then
-                echo "Warmup skipped: main is unchanged at ${SHORT_SHA} and cache is ${AGE_DAYS}d old."
-                echo "Warmup skipped: \`${TARGET_REPO}@${SHORT_SHA}\` unchanged (cache age: ${AGE_DAYS}d)." >> "$GITHUB_STEP_SUMMARY"
-                SHOULD_BUILD="false"
-              else
-                echo "Warmup needed: target=${SHORT_SHA}, latest_cache=${CACHE_KEY} (${AGE_DAYS}d old)."
+                CACHE_FRESH="true"
               fi
+            fi
+
+            RELEASE_FRESH="true"
+            if [ "$CACHE_FRESH" = "true" ] && [ "$PUBLISH_RELEASE" = "true" ]; then
+              # Ensure all requested targets are already published in the rolling release at SHORT_SHA.
+              RR_SCRIPT=$(mktemp)
+              if gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/rolling_release.py?ref=${GITHUB_SHA}" --jq '.content' | base64 -d > "$RR_SCRIPT" 2>/dev/null; then
+                if ! python3 "$RR_SCRIPT" --mode check --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --sha "$COMMIT_SHA" --targets "$TARGETS_CSV"; then
+                  RELEASE_FRESH="false"
+                fi
+              else
+                RELEASE_FRESH="false"
+              fi
+              rm -f "$RR_SCRIPT"
+            fi
+
+            if [ "$CACHE_FRESH" = "true" ] && [ "$RELEASE_FRESH" = "true" ]; then
+              echo "Warmup skipped: ${TARGET_REPO}@${SHORT_SHA} unchanged (cache age: ${AGE_DAYS}d, targets: ${TARGETS_CSV})."
+              echo "Warmup skipped: \`${TARGET_REPO}@${SHORT_SHA}\` unchanged (cache age: ${AGE_DAYS}d, targets: \`${TARGETS_CSV}\`)." >> "$GITHUB_STEP_SUMMARY"
+              SHOULD_BUILD="false"
             else
-              echo "Warmup needed: no existing cache for prefix ${PREFIX}."
+              echo "Warmup needed: target=${SHORT_SHA}, latest_cache=${CACHE_KEY:-none} (${AGE_DAYS}d old), cache_fresh=${CACHE_FRESH}, release_fresh=${RELEASE_FRESH}."
             fi
           fi
 
@@ -427,6 +556,13 @@ jobs:
             echo "should_build=${SHOULD_BUILD}"
             echo "is_warmup=${IS_WARMUP}"
             echo "is_base_branch=${IS_BASE_BRANCH}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "build_windows_portable=${BUILD_PORTABLE}"
+            echo "build_windows_x64=${BUILD_X64}"
+            echo "primary_target=${PRIMARY_TARGET}"
+            echo "secondary_target=${SECONDARY_TARGET}"
+            echo "targets_csv=${TARGETS_CSV}"
             echo "repository=${TARGET_REPO}"
             echo "ref=${TARGET_REF}"
             echo "commit_sha=${COMMIT_SHA}"
@@ -446,7 +582,7 @@ jobs:
             echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, is_base=${IS_BASE_BRANCH}, submodules=${SUBMODULES_JSON}), Qt ${QT_VERSION}, base_ref=${BASE_REF}, should_build=${SHOULD_BUILD}"
+          echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, targets=${TARGETS_CSV}, is_base=${IS_BASE_BRANCH}, publish_release=${PUBLISH_RELEASE}), Qt ${QT_VERSION}, should_build=${SHOULD_BUILD}"
           echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
 
   node:
@@ -467,7 +603,7 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
-          hostname: fbn-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
+          hostname: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
 
       - name: Elect Coordinators and assign workers
         id: elect
@@ -478,7 +614,7 @@ jobs:
           NODE_INDEX: ${{ matrix.node }}
           TOTAL_NODES: ${{ needs.prepare.outputs.total_nodes }}
           COORDINATOR_COUNT: ${{ needs.prepare.outputs.coordinator_count }}
-          NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
+          NODE_PREFIX: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-
           ELECTION_BENCH_SECONDS: "0.25"
         run: |
           set -euo pipefail
@@ -511,6 +647,8 @@ jobs:
             exit 1
           fi
 
+          cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
+
           if [ "$DIST_ENABLED" != "true" ]; then
             {
               echo "role=coordinator"
@@ -535,13 +673,13 @@ jobs:
             exit 0
           fi
 
-          # Allow inbound TCP 31264 for election (reused by FBuildWorker and Primary shard sync).
+          # Allow inbound TCP 31264-31270 for FASTBuild, election, and Primary control port.
           netsh advfirewall firewall add rule \
             name="FASTBuild Cluster" \
             dir=in \
             action=allow \
             protocol=TCP \
-            localport="${FASTBUILD_PORT}" \
+            localport="31264-31270" \
             profile=any >/dev/null
 
           cp ./_ci/scripts/elect_coordinator.py "${RUNNER_TEMP}/elect_coordinator.py"
@@ -555,6 +693,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
           BUILD_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
           BUILD_STEP_NAME: Configure and build with FASTBuild
         run: |
@@ -609,42 +748,18 @@ jobs:
           sys.exit(1)
           PY
 
-          echo "Waiting for assigned coordinator '${BUILD_JOB_NAME}' to finish compiling..."
-          while true; do
-            if ! kill -0 "$WORKER_PID" 2>/dev/null; then
-              echo "::warning::FBuildWorker exited unexpectedly"
-              break
-            fi
+          echo "Waiting for Primary (${PRIMARY_IP:-api-fallback}:${CONTROL_PORT}, job '${BUILD_JOB_NAME}')..."
+          python3 "${RUNNER_TEMP}/shard_sync.py" \
+            --mode wait-done \
+            --primary-ip "${PRIMARY_IP}" \
+            --port "${CONTROL_PORT}" \
+            --build-job-name "${BUILD_JOB_NAME}" \
+            --build-step-name "${BUILD_STEP_NAME}" \
+            --timeout 3600
 
-            STATE=$(gh api \
-              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
-              2>/dev/null \
-              | jq -r --arg job "$BUILD_JOB_NAME" --arg step "$BUILD_STEP_NAME" '
-                if $job == "__ALL_COORDINATORS__" then
-                  (.jobs // [] | map(select(.name | startswith("node (")))) as $nodes
-                  | ($nodes | map(select((.steps // []) | any((.name == "Generate PortableApps launcher" or .name == "Prepare caches and write summary") and (.status == "in_progress" or .status == "completed") and .conclusion != "skipped")))) as $post
-                  | ($nodes | map(select((.steps // []) | any((.name == "Restore Qt cache" or .name == "Prepare workspace and tools" or .name == $step) and .conclusion != "skipped" and (.status == "in_progress" or .status == "completed"))))) as $coords
-                  | ($coords | map(select(.status != "completed" and (((.steps // []) | map(select(.name == $step and .status == "completed")) | length) == 0)))) as $active
-                  | if ($post | length) > 0 then "done:primary_post"
-                    elif ($coords | length) > 0 and ($active | length) == 0 then "done:all_coords"
-                    else "running"
-                    end
-                else
-                  (.jobs // [] | map(select(.name == $job)) | .[0]) as $j
-                  | if $j == null then "pending"
-                    elif $j.status == "completed" then "done:job:" + ($j.conclusion // "unknown")
-                    elif (($j.steps // [] | map(select(.name == $step and .status == "completed")) | length) > 0) then "done:step"
-                    else "running"
-                    end
-                end
-              ' 2>/dev/null | tr -d '\r' || echo "api_error")
-
-            if [[ "$STATE" == done:* ]]; then
-              echo "Coordinator finished (${STATE}); shutting down worker."
-              break
-            fi
-            sleep 4
-          done
+          if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+            echo "::warning::FBuildWorker had exited before shutdown"
+          fi
 
       # -----------------------------------------------------------------------
       # Coordinator path (runs on Primary and Secondary sharded coordinators)
@@ -721,6 +836,8 @@ jobs:
           COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
           SUBMODULES_JSON: ${{ needs.prepare.outputs.submodules }}
           IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
+          BUILD_WINDOWS_PORTABLE: ${{ needs.prepare.outputs.build_windows_portable }}
+          PRIMARY_TARGET: ${{ needs.prepare.outputs.primary_target }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
@@ -732,8 +849,8 @@ jobs:
           ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
           OTHER_SECONDARY_IPS: ${{ steps.elect.outputs.other_secondary_ips }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
-          NODE_PREFIX: fbn-${{ github.run_id }}-${{ github.run_attempt }}-
-          SELF_HOSTNAME: fbn-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
+          NODE_PREFIX: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-
+          SELF_HOSTNAME: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.node }}
           LUPDATE_ARGS: ""
           POSTPROCESS_ARGS: "--warn-only --generate-placeholder-translations"
           POSTPROCESS_LAUNCHER: "python3 -X utf8"
@@ -749,12 +866,15 @@ jobs:
           SKELETON_POSIX="$(cygpath -u "${CMAKE_SKELETON_DIR}")"
           mkdir -p "$TOOLS_POSIX/bin" "$TOOLS_POSIX/fastbuild" "$FBUILD_POSIX" "$QMLCACHE_POSIX" "$AUTOGEN_POSIX" "$LRELEASE_POSIX" "$SKELETON_POSIX" "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
 
+          # Clean legacy root-level skeleton files now that skeletons live under per-target subdirs.
+          rm -rf "${SKELETON_POSIX}/skeleton.tar" "${SKELETON_POSIX}/skeleton.hash" "${SKELETON_POSIX}/meta.json" "${SKELETON_POSIX}/install_extras" "${SKELETON_POSIX}/soundfont" "${SKELETON_POSIX}/msvc-extra-files.txt"
+
           cp ./_ci/scripts/resolve_msvc_extra_files.py "${RUNNER_TEMP}/resolve_msvc_extra_files.py"
-          cp ./_ci/scripts/shard_sync.py "${RUNNER_TEMP}/shard_sync.py"
           cp ./_ci/scripts/cmake_skeleton_cache.py "${RUNNER_TEMP}/cmake_skeleton_cache.py"
           cp ./_ci/scripts/upstream_cmake_configure.py "${RUNNER_TEMP}/upstream_cmake_configure.py"
           cp ./_ci/scripts/upstream_setup.py "${RUNNER_TEMP}/upstream_setup.py"
           cp ./_ci/scripts/fbuild_delta_cache.py "${RUNNER_TEMP}/fbuild_delta_cache.py"
+          cp ./_ci/scripts/rolling_release.py "${RUNNER_TEMP}/rolling_release.py"
 
           # Snapshot pure base FASTBuild files before overlaying any branch delta cache.
           if [ "$IS_BASE_BRANCH" != "true" ]; then
@@ -836,13 +956,14 @@ jobs:
             SUB_IDX=$((SUB_IDX + 1))
           done < <(printf '%s' "${SUBMODULES_JSON:-[]}" | jq -r '.[] | "\(.path)\t\(.repo)\t\(.sha)"' | tr -d '\r')
 
-          # 1b) Speculatively extract cached CMake skeleton.tar into build.release while tarballs download.
+          # 1b) Speculatively extract cached CMake skeleton.tar for primary target while tarballs download.
           PID_SKEL=""
-          if [ -f "${SKELETON_POSIX}/skeleton.tar" ]; then
+          PRIMARY_SKEL_TAR="${SKELETON_POSIX}/${PRIMARY_TARGET}/skeleton.tar"
+          if [ -f "$PRIMARY_SKEL_TAR" ]; then
             (
               rm -rf build.release
               mkdir -p build.release
-              "$TAR_EXE" -xf "$(cygpath -w "${SKELETON_POSIX}/skeleton.tar")" -C build.release
+              "$TAR_EXE" -xf "$(cygpath -w "$PRIMARY_SKEL_TAR")" -C build.release
             ) &
             PID_SKEL=$!
           fi
@@ -891,7 +1012,7 @@ jobs:
             fi
 
             PID_PA=""
-            if [ "$IS_PRIMARY" = "true" ] && [ ! -f "$LAUNCHER_EXE" ]; then
+            if [ "$IS_PRIMARY" = "true" ] && [ "$BUILD_WINDOWS_PORTABLE" = "true" ] && [ ! -f "$LAUNCHER_EXE" ]; then
               echo "Downloading PortableApps.com Launcher..."
               (
                 set -euo pipefail
@@ -1082,7 +1203,8 @@ jobs:
           bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
           bash ./buildscripts/ci/tools/make_revision_env.sh "${COMMIT_SHA:0:7}"
           MUSESCORE_REVISION=$(tr -d '\r\n' < ./build.artifacts/env/build_revision.env)
-          UPLOAD_ARTIFACT_NAME="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
+          UPLOAD_ARTIFACT_PORTABLE="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_portable_${BRANCH_SLUG}_${SHORT_SHA}")"
+          UPLOAD_ARTIFACT_X64="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_Win_x64_${BRANCH_SLUG}_${SHORT_SHA}")"
 
           FBUILD_BEFORE=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
           TOOLS_UPDATED="false"
@@ -1106,7 +1228,8 @@ jobs:
             echo "BUILD_MODE=${BUILD_MODE}"
             echo "BUILD_NUMBER=${BUILD_NUMBER}"
             echo "MUSESCORE_REVISION=${MUSESCORE_REVISION}"
-            echo "UPLOAD_ARTIFACT_NAME=${UPLOAD_ARTIFACT_NAME}"
+            echo "UPLOAD_ARTIFACT_PORTABLE=${UPLOAD_ARTIFACT_PORTABLE}"
+            echo "UPLOAD_ARTIFACT_X64=${UPLOAD_ARTIFACT_X64}"
             echo "QT_ROOT_DIR=${QT_ROOT_WIN}"
             echo "QT_PLUGIN_PATH=${QT_ROOT_WIN}\\plugins"
             echo "QML2_IMPORT_PATH=${QT_ROOT_WIN}\\qml"
@@ -1134,6 +1257,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
+          DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          PRIMARY_TARGET: ${{ needs.prepare.outputs.primary_target }}
+          SECONDARY_TARGET: ${{ needs.prepare.outputs.secondary_target }}
           SHARD_INDEX: ${{ steps.elect.outputs.shard_index }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
           SHARD_WEIGHTS: ${{ steps.elect.outputs.shard_weights }}
@@ -1172,13 +1298,19 @@ jobs:
           IF DEFINED LLD_LINK_PATH ECHO Linker: lld-link %LLD_LINK_PATH%
           IF NOT DEFINED LLD_LINK_PATH ECHO Linker: MSVC link.exe
           ECHO CMake: %CMAKE_VER%
+          ECHO Targets: primary=%PRIMARY_TARGET%, secondary=%SECONDARY_TARGET%
           ECHO Shard: %SHARD_INDEX%/%SHARD_COUNT% (primary=%IS_PRIMARY%, weights=%SHARD_WEIGHTS%)
           ECHO FASTBUILD_WORKERS: %FASTBUILD_WORKERS%
 
-          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
+          IF EXIST out RMDIR /S /Q out
+          MKDIR out
+
+          SET CUR_TARGET=%PRIMARY_TARGET%
+          SET CUR_SKELETON_DIR=%CMAKE_SKELETON_DIR%\%PRIMARY_TARGET%
+          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "target=%CUR_TARGET%" --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
             SET CMAKE_CONFIG_HASH=%%h
           )
-          ECHO CMake config hash: %CMAKE_CONFIG_HASH%
+          ECHO CMake config hash (%CUR_TARGET%): %CMAKE_CONFIG_HASH%
 
           SET PRIMARY_RESTORE_ARGS=
           IF "%IS_PRIMARY%"=="true" SET PRIMARY_RESTORE_ARGS=--restore-soundfont --restore-install
@@ -1189,7 +1321,7 @@ jobs:
           python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
             --mode restore ^
             --build-dir build.release ^
-            --cache-dir "%CMAKE_SKELETON_DIR%" ^
+            --cache-dir "%CUR_SKELETON_DIR%" ^
             --hash "%CMAKE_CONFIG_HASH%" ^
             --build-number "%BUILD_NUMBER%" ^
             --revision "%MUSESCORE_REVISION%" ^
@@ -1203,10 +1335,11 @@ jobs:
             python3 "%RUNNER_TEMP%\resolve_msvc_extra_files.py" "%RUNNER_TEMP%\msvc-extra-files.txt" || exit /b 1
           )
 
-          IF "%CMAKE_CACHE_HIT%"=="true" GOTO AFTER_CMAKE
+          IF "%CMAKE_CACHE_HIT%"=="true" GOTO AFTER_CMAKE_PRIMARY
 
           python3 "%RUNNER_TEMP%\upstream_cmake_configure.py" ^
             --mode configure ^
+            --target "%CUR_TARGET%" ^
             --repo-dir . ^
             --build-number "%BUILD_NUMBER%" ^
             --revision "%MUSESCORE_REVISION%" ^
@@ -1218,7 +1351,7 @@ jobs:
             python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
               --mode save ^
               --build-dir build.release ^
-              --cache-dir "%CMAKE_SKELETON_DIR%" ^
+              --cache-dir "%CUR_SKELETON_DIR%" ^
               --hash "%CMAKE_CONFIG_HASH%" ^
               --build-number "%BUILD_NUMBER%" ^
               --revision "%MUSESCORE_REVISION%" ^
@@ -1228,7 +1361,8 @@ jobs:
               --install-dir build.install && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
           )
 
-          :AFTER_CMAKE
+          :AFTER_CMAKE_PRIMARY
+          SET REPO_ROOT=%CD%
           cd build.release
 
           SET LRELEASE_ARGS=
@@ -1248,29 +1382,45 @@ jobs:
             -stats-out "%RUNNER_TEMP%\fbuild-stats.json" ^
             fbuild.bff || exit /b 1
 
+          SET SYNC_STARTED=false
+          SET SYNC_LOG=%RUNNER_TEMP%\shard-sync.log
+
           IF "%SHARD_COUNT%"=="1" GOTO BUILD_SINGLE
           IF "%IS_PRIMARY%"=="true" GOTO BUILD_PRIMARY
           GOTO BUILD_SECONDARY
 
           :BUILD_SINGLE
-          IF DEFINED FASTBUILD_WORKERS (
-            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary all || exit /b 1
-          ) ELSE (
-            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || exit /b 1
+          IF "%DIST_ENABLED%"=="true" (
+            start /B "" python3 "%RUNNER_TEMP%\shard_sync.py" ^
+              --mode receive ^
+              --port %CONTROL_PORT% ^
+              --expected-shards 0 ^
+              --build-dir "%CD%" ^
+              --fbuild-cache-dir "%FBUILD_CACHE_DIR%" ^
+              --qmlcache-dir "%QMLCACHE_DIR%" ^
+              --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" > "%SYNC_LOG%" 2>&1
+            python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait-ready --port %CONTROL_PORT% --timeout 15 || (type "%SYNC_LOG%" & exit /b 1)
+            SET SYNC_STARTED=true
           )
-          cmake --install . || exit /b 1
+          IF DEFINED FASTBUILD_WORKERS (
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary all || GOTO PRIMARY_FAIL
+          ) ELSE (
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || GOTO PRIMARY_FAIL
+          )
+          cmake --install . || GOTO PRIMARY_FAIL
           python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-lrelease --pending-json "%RUNNER_TEMP%\lrelease-pending.json" --cache-dir "%LRELEASE_CACHE_DIR%" > "%RUNNER_TEMP%\lrelease-save.log" && type "%RUNNER_TEMP%\lrelease-save.log"
-          GOTO BUILD_DONE
+          cd "%REPO_ROOT%"
+          MOVE build.install "out\%PRIMARY_TARGET%" || GOTO PRIMARY_FAIL
+          GOTO MAYBE_SECOND_TARGET
 
           :BUILD_PRIMARY
           SET /A EXPECTED_SECONDARIES=%SHARD_COUNT%-1
-          SET SYNC_LOG=%RUNNER_TEMP%\shard-sync.log
           SET LIBS_DONE=%RUNNER_TEMP%\shard-libs.done
           SET CACHE_DONE=%RUNNER_TEMP%\shard-cache.done
 
           start /B "" python3 "%RUNNER_TEMP%\shard_sync.py" ^
             --mode receive ^
-            --port %FASTBUILD_PORT% ^
+            --port %CONTROL_PORT% ^
             --expected-shards %EXPECTED_SECONDARIES% ^
             --build-dir "%CD%" ^
             --fbuild-cache-dir "%FBUILD_CACHE_DIR%" ^
@@ -1279,52 +1429,146 @@ jobs:
             --libs-done-file "%LIBS_DONE%" ^
             --cache-done-file "%CACHE_DONE%" > "%SYNC_LOG%" 2>&1
 
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait-ready --port %FASTBUILD_PORT% --timeout 15 || (type "%SYNC_LOG%" & exit /b 1)
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait-ready --port %CONTROL_PORT% --timeout 15 || (type "%SYNC_LOG%" & exit /b 1)
+          SET SYNC_STARTED=true
 
-          ECHO === Primary Phase 1: Building shard_1 ===
+          ECHO === Primary Phase 1 (%PRIMARY_TARGET%): Building shard_1 ===
           IF DEFINED FASTBUILD_WORKERS (
-            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary shard_1 || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary shard_1 || GOTO PRIMARY_FAIL
           ) ELSE (
-            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary shard_1 || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary shard_1 || GOTO PRIMARY_FAIL
           )
 
-          ECHO === Primary Phase 2: Waiting for %EXPECTED_SECONDARIES% secondary shard .lib uploads ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%LIBS_DONE%" --secondary-jobs "%SECONDARY_JOB_NAMES%" --timeout 900 || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+          ECHO === Primary Phase 2 (%PRIMARY_TARGET%): Waiting for %EXPECTED_SECONDARIES% secondary shard .lib uploads ===
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%LIBS_DONE%" --secondary-jobs "%SECONDARY_JOB_NAMES%" --timeout 900 || GOTO PRIMARY_FAIL
 
-          ECHO === Primary Phase 3: Final link ===
+          ECHO === Primary Phase 3 (%PRIMARY_TARGET%): Final link ===
           IF EXIST fbuild-link.bff (
-            FBuild.exe -config fbuild-link.bff -summary phase3_link || FBuild.exe -config fbuild.bff -cache -summary all || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+            FBuild.exe -config fbuild-link.bff -summary phase3_link || FBuild.exe -config fbuild.bff -cache -summary all || GOTO PRIMARY_FAIL
           ) ELSE (
-            FBuild.exe -config fbuild.bff -cache -summary all || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+            FBuild.exe -config fbuild.bff -cache -summary all || GOTO PRIMARY_FAIL
           )
 
-          cmake --install . || (python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT% & type "%SYNC_LOG%" & exit /b 1)
+          cmake --install . || GOTO PRIMARY_FAIL
 
           python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-lrelease --pending-json "%RUNNER_TEMP%\lrelease-pending.json" --cache-dir "%LRELEASE_CACHE_DIR%" > "%RUNNER_TEMP%\lrelease-save.log" && type "%RUNNER_TEMP%\lrelease-save.log"
 
-          ECHO === Primary Phase 4: Waiting briefly for secondary cache delta sync ===
+          ECHO === Primary Phase 4 (%PRIMARY_TARGET%): Waiting briefly for secondary cache delta sync ===
           python3 "%RUNNER_TEMP%\shard_sync.py" --mode wait --done-file "%CACHE_DONE%" --timeout 90 || ECHO Warning: timed out waiting for secondary cache delta
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %FASTBUILD_PORT%
-          ECHO === Shard Sync Log ===
-          type "%SYNC_LOG%"
+          cd "%REPO_ROOT%"
+          MOVE build.install "out\%PRIMARY_TARGET%" || GOTO PRIMARY_FAIL
+          GOTO MAYBE_SECOND_TARGET
+
+          :MAYBE_SECOND_TARGET
+          IF "%SECONDARY_TARGET%"=="" GOTO PRIMARY_SHUTDOWN
+
+          ECHO === Building secondary Windows target (%SECONDARY_TARGET%) using shared warm cache ===
+          IF EXIST build.release RMDIR /S /Q build.release
+          IF EXIST build.install RMDIR /S /Q build.install
+
+          SET CUR_TARGET=%SECONDARY_TARGET%
+          SET CUR_SKELETON_DIR=%CMAKE_SKELETON_DIR%\%SECONDARY_TARGET%
+          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "target=%CUR_TARGET%" --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
+            SET CMAKE_CONFIG_HASH2=%%h
+          )
+          ECHO CMake config hash (%CUR_TARGET%): %CMAKE_CONFIG_HASH2%
+
+          SET CMAKE_CACHE_HIT2=false
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
+            --mode restore ^
+            --build-dir build.release ^
+            --cache-dir "%CUR_SKELETON_DIR%" ^
+            --hash "%CMAKE_CONFIG_HASH2%" ^
+            --build-number "%BUILD_NUMBER%" ^
+            --revision "%MUSESCORE_REVISION%" ^
+            --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+            --soundfont-dir share\sound ^
+            --install-dir build.install ^
+            --restore-install && SET CMAKE_CACHE_HIT2=true
+
+          IF "%CMAKE_CACHE_HIT2%"=="true" GOTO AFTER_CMAKE_SECONDARY
+
+          python3 "%RUNNER_TEMP%\upstream_cmake_configure.py" ^
+            --mode configure ^
+            --target "%CUR_TARGET%" ^
+            --repo-dir . ^
+            --build-number "%BUILD_NUMBER%" ^
+            --revision "%MUSESCORE_REVISION%" ^
+            --target-ref "%TARGET_REF%" ^
+            --cache-path "D:/a/.fbuild-cache" ^
+            --linker "%LLD_LINK_PATH%" || GOTO PRIMARY_FAIL
+
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" ^
+            --mode save ^
+            --build-dir build.release ^
+            --cache-dir "%CUR_SKELETON_DIR%" ^
+            --hash "%CMAKE_CONFIG_HASH2%" ^
+            --build-number "%BUILD_NUMBER%" ^
+            --revision "%MUSESCORE_REVISION%" ^
+            --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+            --soundfont-dir share\sound ^
+            --sf-version-before "%SF_VERSION_BEFORE%" ^
+            --install-dir build.install && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
+
+          :AFTER_CMAKE_SECONDARY
+          cd build.release
+          "%RUNNER_TEMP%\fbuild-unity-order.exe" ^
+            -msvc-extra-files "%RUNNER_TEMP%\msvc-extra-files.txt" ^
+            -worker-connection-limit 32 ^
+            -decouple-compile-libs ^
+            -autogen-cache-exe "%RUNNER_TEMP%\autogen-cache.exe" ^
+            -lrelease-cache-dir "%LRELEASE_CACHE_DIR%" ^
+            -lrelease-version "%LRELEASE_VERSION%" ^
+            -lrelease-pending-out "%RUNNER_TEMP%\lrelease-pending-2.json" ^
+            -shard-count 1 ^
+            -shard-index 1 ^
+            -stats-out "%RUNNER_TEMP%\fbuild-stats-2.json" ^
+            fbuild.bff || GOTO PRIMARY_FAIL
+
+          IF DEFINED FASTBUILD_WORKERS (
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats-2.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary all || GOTO PRIMARY_FAIL
+          ) ELSE (
+            "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats-2.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary all || GOTO PRIMARY_FAIL
+          )
+          cmake --install . || GOTO PRIMARY_FAIL
+          python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode save-lrelease --pending-json "%RUNNER_TEMP%\lrelease-pending-2.json" --cache-dir "%LRELEASE_CACHE_DIR%" >> "%RUNNER_TEMP%\lrelease-save.log"
+          cd "%REPO_ROOT%"
+          MOVE build.install "out\%SECONDARY_TARGET%" || GOTO PRIMARY_FAIL
+
+          :PRIMARY_SHUTDOWN
+          IF "%SYNC_STARTED%"=="true" (
+            python3 "%RUNNER_TEMP%\shard_sync.py" --mode mark-done --port %CONTROL_PORT%
+            ping -n 3 127.0.0.1 >nul
+            python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %CONTROL_PORT%
+            ECHO === Shard Sync Log ===
+            type "%SYNC_LOG%"
+          )
           GOTO BUILD_DONE
+
+          :PRIMARY_FAIL
+          IF "%SYNC_STARTED%"=="true" (
+            python3 "%RUNNER_TEMP%\shard_sync.py" --mode shutdown --port %CONTROL_PORT%
+            ECHO === Shard Sync Log ===
+            type "%SYNC_LOG%"
+          )
+          exit /b 1
 
           :BUILD_SECONDARY
           SET CACHE_SNAP=%RUNNER_TEMP%\cache-snap.json
           python3 "%RUNNER_TEMP%\shard_sync.py" --mode snapshot-cache --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --snapshot "%CACHE_SNAP%" || exit /b 1
 
-          ECHO === Secondary Shard %SHARD_INDEX%/%SHARD_COUNT%: Building shard_%SHARD_INDEX% ===
+          ECHO === Secondary Shard %SHARD_INDEX%/%SHARD_COUNT% (%PRIMARY_TARGET%): Building shard_%SHARD_INDEX% ===
           IF DEFINED FASTBUILD_WORKERS (
             "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -dist -distverbose -nolocalrace -summary shard_%SHARD_INDEX% || exit /b 1
           ) ELSE (
             "%RUNNER_TEMP%\fbuild-progress.exe" -stats "%RUNNER_TEMP%\fbuild-stats.json" -strip-prefix "%CD%" -- FBuild.exe -config fbuild.bff -cache -summary shard_%SHARD_INDEX% || exit /b 1
           )
 
-          ECHO === Secondary Shard %SHARD_INDEX%: Uploading .lib files to Primary (%PRIMARY_IP%) ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-libs --primary-ip "%PRIMARY_IP%" --port %FASTBUILD_PORT% --shard %SHARD_INDEX% --manifest "%RUNNER_TEMP%\shard-manifest.json" --build-dir "%CD%" --timeout 180 || exit /b 1
+          ECHO === Secondary Shard %SHARD_INDEX%: Uploading .lib files to Primary (%PRIMARY_IP%:%CONTROL_PORT%) ===
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-libs --primary-ip "%PRIMARY_IP%" --port %CONTROL_PORT% --shard %SHARD_INDEX% --manifest "%RUNNER_TEMP%\shard-manifest.json" --build-dir "%CD%" --timeout 180 || exit /b 1
 
-          ECHO === Secondary Shard %SHARD_INDEX%: Uploading new cache entries to Primary (%PRIMARY_IP%) ===
-          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-cache --primary-ip "%PRIMARY_IP%" --port %FASTBUILD_PORT% --shard %SHARD_INDEX% --snapshot "%CACHE_SNAP%" --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --timeout 90 || ECHO Warning: cache delta upload skipped
+          ECHO === Secondary Shard %SHARD_INDEX%: Uploading new cache entries to Primary (%PRIMARY_IP%:%CONTROL_PORT%) ===
+          python3 "%RUNNER_TEMP%\shard_sync.py" --mode send-cache --primary-ip "%PRIMARY_IP%" --port %CONTROL_PORT% --shard %SHARD_INDEX% --snapshot "%CACHE_SNAP%" --fbuild-cache-dir "%FBUILD_CACHE_DIR%" --qmlcache-dir "%QMLCACHE_DIR%" --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" --timeout 90 || ECHO Warning: cache delta upload skipped
 
           :BUILD_DONE
 
@@ -1333,30 +1577,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PRIMARY_IP: ${{ steps.elect.outputs.primary_ip }}
           BUILD_JOB_NAME: ${{ steps.elect.outputs.primary_job_name }}
           BUILD_STEP_NAME: Configure and build with FASTBuild
         run: |
           set -euo pipefail
-
-          check_primary() {
-            gh api \
-              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
-              2>/dev/null \
-              | jq -r --arg job "$BUILD_JOB_NAME" --arg step "$BUILD_STEP_NAME" '
-                (.jobs // [] | map(select(.name == $job)) | .[0]) as $j
-                | if $j == null then "pending"
-                  elif $j.status == "completed" then "done:job:" + ($j.conclusion // "unknown")
-                  elif (($j.steps // [] | map(select(.name == $step and .status == "completed")) | length) > 0) then "done:step"
-                  else "running"
-                  end
-              ' 2>/dev/null | tr -d '\r' || echo "api_error"
-          }
-
-          STATE=$(check_primary)
-          if [[ "$STATE" == done:* ]]; then
-            echo "Primary already finished (${STATE}); skipping FBuildWorker morph."
-            exit 0
-          fi
 
           TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
           TOOLS_POSIX="$(cygpath -u "${TOOLS_CACHE_DIR}")"
@@ -1374,39 +1599,84 @@ jobs:
 
           echo "Secondary shard finished early; morphing into FBuildWorker to help remaining coordinators..."
           "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
-          WORKER_PID=$!
 
-          while true; do
-            if ! kill -0 "$WORKER_PID" 2>/dev/null; then
-              break
-            fi
-            STATE=$(check_primary)
-            if [[ "$STATE" == done:* ]]; then
-              echo "Primary finished (${STATE}); shutting down morphed FBuildWorker."
-              break
-            fi
-            sleep 3
-          done
+          python3 "${RUNNER_TEMP}/shard_sync.py" \
+            --mode wait-done \
+            --primary-ip "${PRIMARY_IP}" \
+            --port "${CONTROL_PORT}" \
+            --build-job-name "${BUILD_JOB_NAME}" \
+            --build-step-name "${BUILD_STEP_NAME}" \
+            --timeout 3600
 
       - name: Generate PortableApps launcher
-        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.is_warmup != 'true'
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.build_windows_portable == 'true' && (needs.prepare.outputs.is_warmup != 'true' || needs.prepare.outputs.publish_release == 'true')
         shell: cmd
         run: |
-          IF NOT EXIST build.install\App\AppInfo\appinfo.ini (
-            ECHO ::error::Missing build.install\App\AppInfo\appinfo.ini; aborting before PortableApps launcher generator
+          IF NOT EXIST out\windows_portable\App\AppInfo\appinfo.ini (
+            ECHO ::error::Missing out\windows_portable\App\AppInfo\appinfo.ini; aborting before PortableApps launcher generator
             exit /b 1
           )
-          CALL "%TOOLS_CACHE_DIR%\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe" %CD%\build.install || exit /b 1
-          dir /b build.install\*.exe || exit /b 1
+          CALL "%TOOLS_CACHE_DIR%\portableappslauncher\Launcher\PortableApps.comLauncherGenerator.exe" %CD%\out\windows_portable || exit /b 1
+          dir /b out\windows_portable\*.exe || exit /b 1
 
-      - name: Upload PortableApps artifact
-        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.is_warmup != 'true'
+      - name: Upload windows_portable artifact
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.build_windows_portable == 'true' && needs.prepare.outputs.is_warmup != 'true' && needs.prepare.outputs.publish_release != 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.UPLOAD_ARTIFACT_NAME }}
-          path: build.install
+          name: ${{ env.UPLOAD_ARTIFACT_PORTABLE }}
+          path: out/windows_portable
           compression-level: 0
           retention-days: 7
+
+      - name: Upload windows_x64 artifact
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.build_windows_x64 == 'true' && needs.prepare.outputs.is_warmup != 'true' && needs.prepare.outputs.publish_release != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.UPLOAD_ARTIFACT_X64 }}
+          path: out/windows_x64
+          compression-level: 0
+          retention-days: 7
+
+      - name: Publish rolling pre-release assets
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_WINDOWS_PORTABLE: ${{ needs.prepare.outputs.build_windows_portable }}
+          BUILD_WINDOWS_X64: ${{ needs.prepare.outputs.build_windows_x64 }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SOURCE_REPO: ${{ needs.prepare.outputs.repository }}
+          SOURCE_REF: ${{ needs.prepare.outputs.ref }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          RELEASE_DIR="${TEMP_POSIX}/release-assets"
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+
+          ASSET_ARGS=()
+          if [ "$BUILD_WINDOWS_PORTABLE" = "true" ]; then
+            PORTABLE_ZIP="${RELEASE_DIR}/MuseScore-Studio-Windows-Portable-x64.zip"
+            (cd out/windows_portable && 7z a -tzip -mx=1 "$(cygpath -w "$PORTABLE_ZIP")" . >/dev/null)
+            ASSET_ARGS+=(--asset "windows_portable=$(cygpath -w "$PORTABLE_ZIP")")
+          fi
+          if [ "$BUILD_WINDOWS_X64" = "true" ]; then
+            X64_ZIP="${RELEASE_DIR}/MuseScore-Studio-Windows-x64.zip"
+            (cd out/windows_x64 && 7z a -tzip -mx=1 "$(cygpath -w "$X64_ZIP")" . >/dev/null)
+            ASSET_ARGS+=(--asset "windows_x64=$(cygpath -w "$X64_ZIP")")
+          fi
+
+          python3 "${RUNNER_TEMP}/rolling_release.py" \
+            --mode publish \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${RELEASE_TAG}" \
+            --source-repo "${SOURCE_REPO}" \
+            --source-ref "${SOURCE_REF}" \
+            --sha "${COMMIT_SHA}" \
+            --build-number "${BUILD_NUMBER}" \
+            "${ASSET_ARGS[@]}"
 
       - name: Prepare caches and write summary
         id: prepare-save
@@ -1415,9 +1685,11 @@ jobs:
         env:
           IS_WARMUP: ${{ needs.prepare.outputs.is_warmup }}
           IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           RESTORED_FBUILD: ${{ steps.restore-fbuild.outputs.cache-matched-key }}
           RESTORED_FBUILD_DELTA: ${{ steps.restore-fbuild-delta.outputs.cache-matched-key }}
           RESTORED_META: ${{ steps.restore-meta.outputs.cache-matched-key }}
@@ -1451,11 +1723,11 @@ jobs:
 
           if [ "$IS_BASE_BRANCH" = "true" ]; then
             if [ -f "build.release/fbuild.bff" ]; then
-              FBuild.exe -config build.release/fbuild.bff -cachetrim 512 || true
+              FBuild.exe -config build.release/fbuild.bff -cachetrim 640 || true
             fi
             FBUILD_COUNT=$(find "$FBUILD_POSIX" -type f 2>/dev/null | wc -l | tr -d ' ')
             if [ "$FBUILD_COUNT" -gt 0 ]; then
-              if [ "$IS_WARMUP" = "true" ] || [ -z "$RESTORED_FBUILD" ] || [ "$FBUILD_DELTA" -gt 2 ]; then
+              if [ "$IS_WARMUP" = "true" ] || [ "$PUBLISH_RELEASE" = "true" ] || [ -z "$RESTORED_FBUILD" ] || [ "$FBUILD_DELTA" -gt 2 ]; then
                 SAVE_FBUILD="true"
               fi
             fi
@@ -1491,8 +1763,9 @@ jobs:
           QMLCACHE_FILES=$(find "$QMLCACHE_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           AUTOGEN_FILES=$(find "$AUTOGEN_POSIX" -name "*.meta.json" -type f 2>/dev/null | wc -l | tr -d ' ')
           LRELEASE_FILES=$(find "$LRELEASE_POSIX" -name "*.qm" -type f 2>/dev/null | wc -l | tr -d ' ')
+          SKELETON_COUNT=$(find "$SKELETON_POSIX" -name "skeleton.tar" -type f 2>/dev/null | wc -l | tr -d ' ')
           SKELETON_PRESENT="false"
-          if [ -f "${SKELETON_POSIX}/skeleton.tar" ]; then
+          if [ "$SKELETON_COUNT" -gt 0 ]; then
             SKELETON_PRESENT="true"
           fi
           echo "FASTBuild cache: ${FBUILD_COUNT} files (${FBUILD_SIZE}, new=${FBUILD_DELTA}, is_base=${IS_BASE_BRANCH}, branch_delta=${DELTA_FILES} files/${DELTA_SIZE})"
@@ -1516,7 +1789,7 @@ jobs:
           fi
           LRELEASE_SAVED="0"
           if [ -f "${RUNNER_TEMP}/lrelease-save.log" ]; then
-            LRELEASE_SAVED=$(sed -nE 's/^LRELEASE_SAVED=([0-9]+).*/\1/p' "${RUNNER_TEMP}/lrelease-save.log" | tail -n 1 | tr -d '\r')
+            LRELEASE_SAVED=$(awk -F= '/^LRELEASE_SAVED=/ { s += $2 } END { print s + 0 }' "${RUNNER_TEMP}/lrelease-save.log" | tr -d '\r')
             if [ -z "$LRELEASE_SAVED" ]; then
               LRELEASE_SAVED="0"
             fi
@@ -1532,8 +1805,8 @@ jobs:
           echo "Cache save decisions: save_fbuild=${SAVE_FBUILD}, save_fbuild_delta=${SAVE_FBUILD_DELTA}, save_meta=${SAVE_META} (qml_misses=${QML_MISSES}, autogen_misses=${AUTOGEN_MISSES}, tools_updated=${TOOLS_UPDATED:-false}, skeleton_updated=${CMAKE_SKELETON_UPDATED}, vcvars_updated=${VCVARS_UPDATED}, lrelease_saved=${LRELEASE_SAVED})"
 
           {
-            echo "### Build Summary"
-            echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`)"
+            echo "### Windows Build Summary"
+            echo "- Target: \`${{ needs.prepare.outputs.repository }}@${{ needs.prepare.outputs.ref }}\` (\`${{ needs.prepare.outputs.short_sha }}\`), variants: \`${TARGETS_CSV}\`"
             echo "- Cluster: \`${{ needs.prepare.outputs.total_nodes }}\` nodes (distributed: \`${{ needs.prepare.outputs.dist_enabled }}\`, coordinators: \`${{ steps.elect.outputs.shard_count }}\`, primary: \`${{ steps.elect.outputs.primary_job_name }}\`)"
             echo "- Qt: \`${{ needs.prepare.outputs.qt_version }}\` (cache hit: \`${{ steps.restore-qt.outputs.cache-hit || 'false' }}\`)"
             echo "- FASTBuild base cache: restored \`${RESTORED_FBUILD:-none}\`, total \`${FBUILD_COUNT}\` files (\`${FBUILD_SIZE}\`, new \`${FBUILD_DELTA}\`, save full: \`${SAVE_FBUILD}\`)"
@@ -1543,7 +1816,7 @@ jobs:
             echo "- Meta cache (${META_SIZE}): restored \`${RESTORED_META:-none}\`, save: \`${SAVE_META}\`"
             echo "  - ${QML_STATS}"
             echo "  - ${AUTOGEN_STATS}"
-            echo "  - CMake skeleton: present=\`${SKELETON_PRESENT}\`, updated=\`${CMAKE_SKELETON_UPDATED}\`"
+            echo "  - CMake skeletons: count=\`${SKELETON_COUNT}\`, updated=\`${CMAKE_SKELETON_UPDATED}\`"
             echo "  - lrelease cache: \`${LRELEASE_FILES}\` entries (newly saved: \`${LRELEASE_SAVED}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1568,7 +1841,7 @@ jobs:
           path: ${{ env.FBUILD_DELTA_DIR }}
           key: fbuild-win-qt${{ needs.prepare.outputs.qt_version }}-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.prepare-save.outputs.TS }}
 
-      - name: Save meta cache (qmlcache, autogen, lrelease, skeleton, tools)
+      - name: Save meta cache (qmlcache, autogen, lrelease, skeletons, tools)
         if: always() && steps.elect.outputs.is_primary == 'true' && steps.prepare-save.outputs.save_meta == 'true'
         uses: actions/cache/save@v6
         with:
