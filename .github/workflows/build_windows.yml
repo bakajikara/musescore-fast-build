@@ -1312,7 +1312,7 @@ jobs:
 
           SET CUR_TARGET=%PRIMARY_TARGET%
           SET CUR_SKELETON_DIR=%CMAKE_SKELETON_DIR%\%PRIMARY_TARGET%
-          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "target=%CUR_TARGET%" --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
+          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "target=%CUR_TARGET%" --extra "sf=shared" --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
             SET CMAKE_CONFIG_HASH=%%h
           )
           ECHO CMake config hash (%CUR_TARGET%): %CMAKE_CONFIG_HASH%
@@ -1332,6 +1332,7 @@ jobs:
             --revision "%MUSESCORE_REVISION%" ^
             --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
             --soundfont-dir share\sound ^
+            --soundfont-cache-dir "%CMAKE_SKELETON_DIR%\_soundfont" ^
             --install-dir build.install ^
             %PRIMARY_RESTORE_ARGS% ^
             %PRE_EXTRACTED_ARG% && SET CMAKE_CACHE_HIT=true
@@ -1362,6 +1363,7 @@ jobs:
               --revision "%MUSESCORE_REVISION%" ^
               --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
               --soundfont-dir share\sound ^
+              --soundfont-cache-dir "%CMAKE_SKELETON_DIR%\_soundfont" ^
               --sf-version-before "%SF_VERSION_BEFORE%" ^
               --install-dir build.install && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
           )
@@ -1485,7 +1487,7 @@ jobs:
 
           SET CUR_TARGET=%SECONDARY_TARGET%
           SET CUR_SKELETON_DIR=%CMAKE_SKELETON_DIR%\%SECONDARY_TARGET%
-          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "target=%CUR_TARGET%" --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
+          FOR /f "usebackq tokens=*" %%h in (`python3 "%RUNNER_TEMP%\cmake_skeleton_cache.py" --mode hash --repo-dir . --extra "target=%CUR_TARGET%" --extra "sf=shared" --extra "qt=%QT_VERSION%" --extra "qtmod=%QT_MODULES_HASH%" --extra "vs=%VS_INSTALL_DIR%" --extra "linker=%LLD_LINK_PATH%" --extra "cmake=%CMAKE_VER%"`) do (
             SET CMAKE_CONFIG_HASH2=%%h
           )
           ECHO CMake config hash (%CUR_TARGET%): %CMAKE_CONFIG_HASH2%
@@ -1500,6 +1502,7 @@ jobs:
             --revision "%MUSESCORE_REVISION%" ^
             --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
             --soundfont-dir share\sound ^
+            --soundfont-cache-dir "%CMAKE_SKELETON_DIR%\_soundfont" ^
             --install-dir build.install ^
             --restore-install && SET CMAKE_CACHE_HIT2=true
 
@@ -1524,6 +1527,7 @@ jobs:
             --revision "%MUSESCORE_REVISION%" ^
             --msvc-extra "%RUNNER_TEMP%\msvc-extra-files.txt" ^
             --soundfont-dir share\sound ^
+            --soundfont-cache-dir "%CMAKE_SKELETON_DIR%\_soundfont" ^
             --sf-version-before "%SF_VERSION_BEFORE%" ^
             --install-dir build.install && ECHO true> "%RUNNER_TEMP%\cmake-skeleton-updated.flag"
 

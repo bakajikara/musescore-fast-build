@@ -153,14 +153,17 @@ ninja install
         self.assertEqual(x64_dir, "build.release")
         self.assertIn("--build-pipewire", x64_cmd)
         self.assertEqual(x64_cmd[x64_cmd.index("-n") + 1], "261227063")
+        self.assertEqual(x64_cmd[x64_cmd.index("--debug_info") + 1], "OFF")
 
         utest_cmd, utest_dir = ucc.build_upstream_linux_cmd("utest", "261227063")
         self.assertEqual(utest_dir, "build.debug")
         self.assertIn("./buildscripts/ci/linux/build_utest.sh", utest_cmd)
+        self.assertNotIn("--debug_info", utest_cmd)
 
         vtest_cmd, vtest_dir = ucc.build_upstream_linux_cmd("vtest", "261227063")
         self.assertEqual(vtest_dir, "build.debug")
         self.assertIn("./buildscripts/ci/vtests/build_and_pack.sh", vtest_cmd)
+        self.assertNotIn("--debug_info", vtest_cmd)
 
     def test_linux_bash_env_stops_after_cmake_on_ninja_and_skips_make_appimage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,12 +221,28 @@ exit 88
         arm_cmd, arm_dir, arm_arch = ucc.build_upstream_macos_cmd("macos_arm64", "261227130")
         self.assertEqual(arm_dir, "build.release")
         self.assertEqual(arm_arch, "arm64")
-        self.assertEqual(arm_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130"])
+        self.assertEqual(arm_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--debug_info", "OFF"])
 
         x64_cmd, x64_dir, x64_arch = ucc.build_upstream_macos_cmd("macos_x86_64", "261227130")
         self.assertEqual(x64_dir, "build.release")
         self.assertEqual(x64_arch, "x86_64")
-        self.assertEqual(x64_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130"])
+        self.assertEqual(x64_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--debug_info", "OFF"])
+
+        # Older branches without --debug_info in build.sh must omit the unknown CLI flag.
+        with tempfile.TemporaryDirectory() as tmp:
+            mac_sh = os.path.join(tmp, "buildscripts", "ci", "macos", "build.sh")
+            lin_sh = os.path.join(tmp, "buildscripts", "ci", "linux", "build.sh")
+            os.makedirs(os.path.dirname(mac_sh))
+            os.makedirs(os.path.dirname(lin_sh))
+            with open(mac_sh, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env bash\n# legacy build.sh without debug flag\n")
+            with open(lin_sh, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env bash\n# legacy build.sh without debug flag\n")
+
+            legacy_mac_cmd, _, _ = ucc.build_upstream_macos_cmd("macos_arm64", "261227130", repo_dir=tmp)
+            legacy_lin_cmd, _ = ucc.build_upstream_linux_cmd("linux_x64", "261227130", repo_dir=tmp)
+            self.assertNotIn("--debug_info", legacy_mac_cmd)
+            self.assertNotIn("--debug_info", legacy_lin_cmd)
 
         got = ucc.rewrite_cmake_args(
             [
@@ -231,15 +250,21 @@ exit 88
                 "-GNinja",
                 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64",
                 "-DMUE_BUILD_MACOS_INTEGRATION=ON",
+                "-UCMAKE_CXX_FLAGS_RELWITHDEBINFO",
             ],
             cache_path="/tmp/fbuild-macos",
             osx_arch="arm64",
-            extra_cmake_args=["-DMUE_BUILD_MACOS_INTEGRATION=OFF"],
+            extra_cmake_args=[
+                "-DMUE_BUILD_MACOS_INTEGRATION=OFF",
+                "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG",
+            ],
         )
         self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", got)
         self.assertNotIn("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64", got)
         self.assertIn("-DMUE_BUILD_MACOS_INTEGRATION=OFF", got)
         self.assertNotIn("-DMUE_BUILD_MACOS_INTEGRATION=ON", got)
+        self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG", got)
+        self.assertNotIn("-UCMAKE_CXX_FLAGS_RELWITHDEBINFO", got)
 
 
 if __name__ == "__main__":

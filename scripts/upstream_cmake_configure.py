@@ -108,6 +108,9 @@ def rewrite_cmake_args(
             i += 1
             continue
 
+        if arg.startswith("-U") and len(arg) > 2 and arg[2:] in extra_override_keys:
+            i += 1
+            continue
         key = _extract_define_key(arg)
         if key in FASTBUILD_OVERRIDE_KEYS:
             i += 1
@@ -353,13 +356,25 @@ def build_upstream_windows_cmd(target: str, build_number: str) -> list[str]:
     ]
 
 
-def build_upstream_linux_cmd(target: str, build_number: str) -> tuple[list[str], str]:
+def _script_supports_flag(script_path: str, flag: str) -> bool:
+    """Return True if the upstream CI build script file mentions flag."""
+    if not script_path or not os.path.isfile(script_path):
+        return False
+    try:
+        with open(script_path, "r", encoding="utf-8", errors="ignore") as fh:
+            return flag in fh.read()
+    except OSError:
+        return False
+
+
+def build_upstream_linux_cmd(target: str, build_number: str, repo_dir: str = "") -> tuple[list[str], str]:
     """Build the upstream Linux CI script command line and expected build directory."""
     if target == "linux_x64":
-        return (
-            ["bash", "./buildscripts/ci/linux/build.sh", "-n", build_number, "--arch", "x86_64", "--build-pipewire"],
-            "build.release",
-        )
+        cmd = ["bash", "./buildscripts/ci/linux/build.sh", "-n", build_number, "--arch", "x86_64", "--build-pipewire"]
+        script_path = os.path.join(repo_dir, "buildscripts", "ci", "linux", "build.sh") if repo_dir else ""
+        if not repo_dir or _script_supports_flag(script_path, "--debug_info"):
+            cmd.extend(["--debug_info", "OFF"])
+        return (cmd, "build.release")
     if target == "utest":
         return (["bash", "./buildscripts/ci/linux/build_utest.sh"], "build.debug")
     if target == "vtest":
@@ -367,15 +382,15 @@ def build_upstream_linux_cmd(target: str, build_number: str) -> tuple[list[str],
     raise ValueError(f"Unsupported Linux target: {target}")
 
 
-def build_upstream_macos_cmd(target: str, build_number: str) -> tuple[list[str], str, str]:
+def build_upstream_macos_cmd(target: str, build_number: str, repo_dir: str = "") -> tuple[list[str], str, str]:
     """Build the upstream macOS CI script command line, build dir, and single-arch override."""
     if target not in MACOS_TARGETS:
         raise ValueError(f"Unsupported macOS target: {target}")
-    return (
-        ["bash", "./buildscripts/ci/macos/build.sh", "-n", build_number],
-        "build.release",
-        MACOS_TARGETS[target],
-    )
+    cmd = ["bash", "./buildscripts/ci/macos/build.sh", "-n", build_number]
+    script_path = os.path.join(repo_dir, "buildscripts", "ci", "macos", "build.sh") if repo_dir else ""
+    if not repo_dir or _script_supports_flag(script_path, "--debug_info"):
+        cmd.extend(["--debug_info", "OFF"])
+    return (cmd, "build.release", MACOS_TARGETS[target])
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -389,12 +404,31 @@ def cmd_configure(args: argparse.Namespace) -> int:
     is_linux_target = args.target in LINUX_TARGETS
     is_macos_target = args.target in MACOS_TARGETS
     osx_arch = args.osx_arch
+    extra_cmake_args = list(args.extra_cmake_arg or [])
     if is_linux_target:
-        cmd, expected_build_dir = build_upstream_linux_cmd(args.target, args.build_number)
+        cmd, expected_build_dir = build_upstream_linux_cmd(args.target, args.build_number, repo_dir=repo_dir)
+        if args.target == "linux_x64" and "--debug_info" not in cmd:
+            extra_cmake_args.extend(
+                [
+                    "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG",
+                    "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG",
+                ]
+            )
     elif is_macos_target:
-        cmd, expected_build_dir, default_arch = build_upstream_macos_cmd(args.target, args.build_number)
+        cmd, expected_build_dir, default_arch = build_upstream_macos_cmd(
+            args.target,
+            args.build_number,
+            repo_dir=repo_dir,
+        )
         if not osx_arch:
             osx_arch = default_arch
+        if "--debug_info" not in cmd:
+            extra_cmake_args.extend(
+                [
+                    "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG",
+                    "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG",
+                ]
+            )
     else:
         build_bat = os.path.join(repo_dir, "buildscripts", "ci", "windows", "build.bat")
         if not os.path.isfile(build_bat):
@@ -422,7 +456,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
             linker_path=args.linker,
             linker_flags=args.linker_flags,
             osx_arch=osx_arch,
-            extra_cmake_args=args.extra_cmake_arg,
+            extra_cmake_args=extra_cmake_args,
             revision=args.revision,
             target_ref=args.target_ref,
             exit_on_ninja=is_linux_target or is_macos_target,

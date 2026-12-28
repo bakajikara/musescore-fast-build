@@ -230,6 +230,7 @@ def save_skeleton(
     soundfont_dir: str = "",
     sf_version_before: str = "",
     install_dir: str = "",
+    soundfont_cache_dir: str = "",
 ) -> dict[str, Any]:
     """Archive a clean pre-build CMake configure directory into cache_dir."""
     start = time.time()
@@ -245,7 +246,7 @@ def save_skeleton(
     tar_path = os.path.join(cache_dir, "skeleton.tar")
     tmp_tar = tar_path + ".tmp"
     file_count = 0
-    with tarfile.open(tmp_tar, mode="w") as tf:
+    with tarfile.open(tmp_tar, "w") as tf:
         for dirpath, dirnames, filenames in os.walk(abs_build):
             rel_dir = os.path.relpath(dirpath, abs_build).replace("\\", "/")
             dirnames[:] = sorted(d for d in dirnames if not _should_skip_build_dir(rel_dir, d))
@@ -278,13 +279,21 @@ def save_skeleton(
                 install_files.append(rel)
 
     soundfont_files: list[str] = []
-    sf_cache = os.path.join(cache_dir, "soundfont")
-    if os.path.isdir(sf_cache):
-        shutil.rmtree(sf_cache, ignore_errors=True)
+    legacy_sf_cache = os.path.join(cache_dir, "soundfont")
+    sf_cache = soundfont_cache_dir if soundfont_cache_dir else legacy_sf_cache
+    is_shared_sf = bool(soundfont_cache_dir) and os.path.abspath(sf_cache) != os.path.abspath(legacy_sf_cache)
+    if is_shared_sf and os.path.isdir(legacy_sf_cache):
+        shutil.rmtree(legacy_sf_cache, ignore_errors=True)
+
+    has_existing_shared_sf = is_shared_sf and os.path.isdir(sf_cache) and any(
+        fname.startswith("MS Basic") for fname in os.listdir(sf_cache)
+    )
     if soundfont_dir and os.path.isdir(soundfont_dir):
         sf_version_after = _read_text_stripped(os.path.join(soundfont_dir, "SF_VERSION"))
         should_cache_sf = (not sf_version_before) or (sf_version_after != sf_version_before)
-        if should_cache_sf:
+        if should_cache_sf or (is_shared_sf and not has_existing_shared_sf):
+            if os.path.isdir(sf_cache):
+                shutil.rmtree(sf_cache, ignore_errors=True)
             os.makedirs(sf_cache, exist_ok=True)
             for fname in sorted(os.listdir(soundfont_dir)):
                 if fname.startswith("MS Basic") or fname == "SF_VERSION":
@@ -292,6 +301,16 @@ def save_skeleton(
                     if os.path.isfile(src):
                         shutil.copy2(src, os.path.join(sf_cache, fname))
                         soundfont_files.append(fname)
+        elif has_existing_shared_sf:
+            soundfont_files = sorted(
+                fname
+                for fname in os.listdir(sf_cache)
+                if os.path.isfile(os.path.join(sf_cache, fname))
+            )
+        elif not is_shared_sf and os.path.isdir(sf_cache):
+            shutil.rmtree(sf_cache, ignore_errors=True)
+    elif not is_shared_sf and os.path.isdir(sf_cache):
+        shutil.rmtree(sf_cache, ignore_errors=True)
 
     meta = {
         "hash": config_hash,
@@ -330,6 +349,7 @@ def restore_skeleton(
     install_dest: str = "",
     restore_install: bool = False,
     pre_extracted: bool = False,
+    soundfont_cache_dir: str = "",
 ) -> bool:
     """Restore a cached CMake configure skeleton if the hash matches exactly."""
     start = time.time()
@@ -389,7 +409,7 @@ def restore_skeleton(
 
     sf_restored = 0
     if restore_soundfont and soundfont_dest:
-        sf_cache = os.path.join(cache_dir, "soundfont")
+        sf_cache = soundfont_cache_dir if soundfont_cache_dir else os.path.join(cache_dir, "soundfont")
         if os.path.isdir(sf_cache):
             os.makedirs(soundfont_dest, exist_ok=True)
             for fname in sorted(os.listdir(sf_cache)):
@@ -506,6 +526,7 @@ def main() -> int:
     parser.add_argument("--revision", default="")
     parser.add_argument("--msvc-extra", default="")
     parser.add_argument("--soundfont-dir", default="")
+    parser.add_argument("--soundfont-cache-dir", default="")
     parser.add_argument("--sf-version-before", default="")
     parser.add_argument("--restore-soundfont", action="store_true")
     parser.add_argument("--install-dir", default="")
@@ -536,6 +557,7 @@ def main() -> int:
             install_dest=args.install_dir,
             restore_install=args.restore_install,
             pre_extracted=args.pre_extracted,
+            soundfont_cache_dir=args.soundfont_cache_dir,
         )
         return 0 if ok else 1
 
@@ -550,6 +572,7 @@ def main() -> int:
             soundfont_dir=args.soundfont_dir,
             sf_version_before=args.sf_version_before,
             install_dir=args.install_dir,
+            soundfont_cache_dir=args.soundfont_cache_dir,
         )
         return 0
 

@@ -192,6 +192,76 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             self.assertIn('SET "TEST_VC_INCLUDE=C:\\VC\\Include"', content)
             self.assertIn('SET "LLD_LINK_PATH=C:/LLVM/lld-link.exe"', content)
 
+    def test_shared_soundfont_cache_deduplicates_and_preserves_across_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            build_a = os.path.join(tmp, "build_a")
+            build_b = os.path.join(tmp, "build_b")
+            build_restore = os.path.join(tmp, "build_restore")
+            skel_root = os.path.join(tmp, "cmake-skeleton")
+            skel_a = os.path.join(skel_root, "macos_arm64")
+            skel_b = os.path.join(skel_root, "macos_x86_64")
+            shared_sf = os.path.join(skel_root, "_soundfont")
+            sf_src = os.path.join(tmp, "sf_src")
+            sf_dst = os.path.join(tmp, "sf_dst")
+            os.makedirs(build_a)
+            os.makedirs(build_b)
+            os.makedirs(sf_src)
+            os.makedirs(os.path.join(skel_a, "soundfont"))
+            with open(os.path.join(skel_a, "soundfont", "MS Basic.sf3"), "wb") as fh:
+                fh.write(b"LEGACY_DUPLICATE")
+
+            for bdir in (build_a, build_b):
+                with open(os.path.join(bdir, "fbuild.bff"), "w", encoding="utf-8") as fh:
+                    fh.write("Alias( 'all' ) { .Targets = {} }\n")
+            with open(os.path.join(sf_src, "SF_VERSION"), "w", encoding="utf-8") as fh:
+                fh.write("0.4\n")
+            with open(os.path.join(sf_src, "MS Basic.sf3"), "wb") as fh:
+                fh.write(b"SHARED_SF3_PAYLOAD")
+
+            # Target A saves into shared _soundfont and removes its legacy per-target copy.
+            meta_a = cmake_skeleton_cache.save_skeleton(
+                build_dir=build_a,
+                cache_dir=skel_a,
+                config_hash="hash_arm64",
+                build_number="261227160",
+                revision="060f3cb",
+                soundfont_dir=sf_src,
+                sf_version_before="",
+                soundfont_cache_dir=shared_sf,
+            )
+            self.assertEqual(meta_a["soundfont_files"], ["MS Basic.sf3", "SF_VERSION"])
+            self.assertFalse(os.path.exists(os.path.join(skel_a, "soundfont")))
+            self.assertTrue(os.path.isfile(os.path.join(shared_sf, "MS Basic.sf3")))
+
+            # Target B saves with unchanged SF_VERSION; it must NOT wipe shared _soundfont.
+            cmake_skeleton_cache.save_skeleton(
+                build_dir=build_b,
+                cache_dir=skel_b,
+                config_hash="hash_x86_64",
+                build_number="261227160",
+                revision="060f3cb",
+                soundfont_dir=sf_src,
+                sf_version_before="0.4",
+                soundfont_cache_dir=shared_sf,
+            )
+            self.assertTrue(os.path.isfile(os.path.join(shared_sf, "MS Basic.sf3")))
+            self.assertFalse(os.path.exists(os.path.join(skel_b, "soundfont")))
+
+            # Restoring Target B recovers MS Basic.sf3 from shared _soundfont.
+            hit = cmake_skeleton_cache.restore_skeleton(
+                build_dir=build_restore,
+                cache_dir=skel_b,
+                expected_hash="hash_x86_64",
+                new_build_number="261227170",
+                new_revision="060f3cb",
+                soundfont_dest=sf_dst,
+                restore_soundfont=True,
+                soundfont_cache_dir=shared_sf,
+            )
+            self.assertTrue(hit)
+            with open(os.path.join(sf_dst, "MS Basic.sf3"), "rb") as fh:
+                self.assertEqual(fh.read(), b"SHARED_SF3_PAYLOAD")
+
 
 if __name__ == "__main__":
     unittest.main()

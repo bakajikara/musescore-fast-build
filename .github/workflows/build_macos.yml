@@ -1160,6 +1160,8 @@ jobs:
               --repo-dir "$REPO_ROOT" \
               --extra "target=${target}" \
               --extra "macint=off" \
+              --extra "dbginfo=off" \
+              --extra "sf=shared" \
               --extra "qt=${QT_VERSION}" \
               --extra "qtmod=${QT_MODULES_HASH}" \
               --extra "clang=${CLANG_VER}" \
@@ -1175,6 +1177,7 @@ jobs:
               --build-number "$BUILD_NUMBER"
               --revision "$MUSESCORE_REVISION"
               --soundfont-dir share/sound
+              --soundfont-cache-dir "${CMAKE_SKELETON_DIR}/_soundfont"
             )
             if [ "$IS_PRIMARY" = "true" ]; then
               restore_args+=(--restore-soundfont)
@@ -1211,6 +1214,7 @@ jobs:
                 --build-number "$BUILD_NUMBER" \
                 --revision "$MUSESCORE_REVISION" \
                 --soundfont-dir share/sound \
+                --soundfont-cache-dir "${CMAKE_SKELETON_DIR}/_soundfont" \
                 --sf-version-before "$SF_VERSION_BEFORE"
               echo "true" > "${RUNNER_TEMP}/cmake-skeleton-updated.flag"
             fi

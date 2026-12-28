@@ -1684,10 +1684,12 @@ jobs:
             local skel_dir="${CMAKE_SKELETON_DIR}/${target}"
             local linker_flags="-fuse-ld=mold"
             local linker_tag="mold-${MOLD_VER}"
+            local dbginfo_tag="on"
             if [ "$target" = "linux_x64" ]; then
               # Strip DWARF debug sections during mold link for linux_x64 (installed with --strip anyway).
               linker_flags="-fuse-ld=mold -Wl,--strip-debug"
               linker_tag="mold-${MOLD_VER}-strip-debug"
+              dbginfo_tag="off"
             fi
 
             local cfg_hash
@@ -1695,6 +1697,8 @@ jobs:
               --mode hash \
               --repo-dir "$REPO_ROOT" \
               --extra "target=${target}" \
+              --extra "dbginfo=${dbginfo_tag}" \
+              --extra "sf=shared" \
               --extra "qt=${QT_VERSION}" \
               --extra "qtmod=${QT_MODULES_HASH}" \
               --extra "gcc=${GCC_VER}" \
@@ -1710,6 +1714,7 @@ jobs:
               --build-number "$BUILD_NUMBER"
               --revision "$MUSESCORE_REVISION"
               --soundfont-dir share/sound
+              --soundfont-cache-dir "${CMAKE_SKELETON_DIR}/_soundfont"
             )
             if [ "$IS_PRIMARY" = "true" ] && [ "$target" = "linux_x64" ]; then
               restore_args+=(--restore-soundfont)
@@ -1747,6 +1752,7 @@ jobs:
                 --build-number "$BUILD_NUMBER" \
                 --revision "$MUSESCORE_REVISION" \
                 --soundfont-dir share/sound \
+                --soundfont-cache-dir "${CMAKE_SKELETON_DIR}/_soundfont" \
                 --sf-version-before "$SF_VERSION_BEFORE"
               echo "true" > "${RUNNER_TEMP}/cmake-skeleton-updated.flag"
             fi
