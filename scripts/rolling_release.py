@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 
@@ -176,6 +177,88 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1
 
 
+def update_release_manifest(
+    repo: str,
+    tag: str,
+    title: str,
+    source_repo: str,
+    source_ref: str,
+    updates: dict[str, dict[str, str]],
+    max_attempts: int = 5,
+    verify_delay_sec: float = 1.0,
+) -> tuple[bool, str]:
+    """Merge target entries into the release body and re-merge if overwritten concurrently."""
+    last_err = ""
+    jitter_seed = sum(ord(ch) for key in sorted(updates.keys()) for ch in key) % 7
+
+    for attempt in range(1, max_attempts + 1):
+        latest_body = fetch_release_body(repo, tag)
+        merged = parse_manifest(latest_body or "")
+        for target, entry in updates.items():
+            merged[target] = dict(entry)
+        final_body = render_release_body(
+            manifest=merged,
+            source_repo=source_repo,
+            source_ref=source_ref,
+        )
+
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp:
+            tmp.write(final_body)
+            notes_path = tmp.name
+        try:
+            edit_res = _run_gh(
+                [
+                    "gh",
+                    "release",
+                    "edit",
+                    tag,
+                    "--repo",
+                    repo,
+                    "--title",
+                    title,
+                    "--notes-file",
+                    notes_path,
+                    "--prerelease",
+                ],
+                check=False,
+            )
+        finally:
+            if os.path.exists(notes_path):
+                os.remove(notes_path)
+
+        if edit_res.returncode != 0:
+            last_err = edit_res.stderr.strip() or f"exit code {edit_res.returncode}"
+            if attempt < max_attempts:
+                backoff = verify_delay_sec + (jitter_seed * 0.15) + (attempt * 0.5)
+                print(
+                    f"::warning::gh release edit attempt {attempt}/{max_attempts} failed ({last_err}); retrying...",
+                    flush=True,
+                )
+                if backoff > 0:
+                    time.sleep(backoff)
+            continue
+
+        # Re-read after a short pause so a concurrent edit from another lane is detected and merged.
+        if verify_delay_sec > 0:
+            time.sleep(verify_delay_sec)
+        confirmed_body = fetch_release_body(repo, tag)
+        confirmed = parse_manifest(confirmed_body or "")
+        if all(confirmed.get(target) == entry for target, entry in updates.items()):
+            return True, ""
+
+        last_err = "concurrent release body update overwrote target manifest entries"
+        if attempt < max_attempts:
+            backoff = (jitter_seed * 0.2) + (attempt * 0.5)
+            print(
+                f"::warning::Release manifest update was overwritten concurrently (attempt {attempt}/{max_attempts}); re-merging...",
+                flush=True,
+            )
+            if backoff > 0:
+                time.sleep(backoff)
+
+    return False, last_err
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     """Upload one or more target assets to the rolling pre-release and update its manifest table."""
     asset_pairs = parse_asset_specs(args.asset)
@@ -189,16 +272,19 @@ def cmd_publish(args: argparse.Namespace) -> int:
             return 1
 
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
-    existing_body = fetch_release_body(args.repo, args.tag)
-    manifest = parse_manifest(existing_body or "")
-
+    target_updates: dict[str, dict[str, str]] = {}
     for target, path in asset_pairs:
-        manifest[target] = {
+        target_updates[target] = {
             "asset": os.path.basename(path),
             "sha": args.sha,
             "build_number": args.build_number,
             "updated_at": now_utc,
         }
+
+    existing_body = fetch_release_body(args.repo, args.tag)
+    manifest = parse_manifest(existing_body or "")
+    for target, entry in target_updates.items():
+        manifest[target] = dict(entry)
 
     new_body = render_release_body(
         manifest=manifest,
@@ -229,48 +315,17 @@ def cmd_publish(args: argparse.Namespace) -> int:
         print(f"::error::gh release upload failed after 3 attempts: {last_err}", file=sys.stderr)
         return 1
 
-    # Re-fetch body before editing so concurrent updates from other jobs are not clobbered.
-    latest_body = fetch_release_body(args.repo, args.tag)
-    merged = parse_manifest(latest_body or "")
-    for target, path in asset_pairs:
-        merged[target] = {
-            "asset": os.path.basename(path),
-            "sha": args.sha,
-            "build_number": args.build_number,
-            "updated_at": now_utc,
-        }
-    final_body = render_release_body(
-        manifest=merged,
+    ok, edit_err = update_release_manifest(
+        repo=args.repo,
+        tag=args.tag,
+        title=args.title,
         source_repo=args.source_repo,
         source_ref=args.source_ref,
+        updates=target_updates,
     )
-
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp:
-        tmp.write(final_body)
-        notes_path = tmp.name
-    try:
-        edit_res = _run_gh(
-            [
-                "gh",
-                "release",
-                "edit",
-                args.tag,
-                "--repo",
-                args.repo,
-                "--title",
-                args.title,
-                "--notes-file",
-                notes_path,
-                "--prerelease",
-            ],
-            check=False,
-        )
-        if edit_res.returncode != 0:
-            print(f"::error::gh release edit failed: {edit_res.stderr.strip()}", file=sys.stderr)
-            return 1
-    finally:
-        if os.path.exists(notes_path):
-            os.remove(notes_path)
+    if not ok:
+        print(f"::error::gh release edit failed: {edit_err}", file=sys.stderr)
+        return 1
 
     uploaded_names = ", ".join(os.path.basename(p) for p in upload_files)
     print(f"Published {uploaded_names} to rolling release '{args.tag}' ({args.sha[:12]}).", flush=True)

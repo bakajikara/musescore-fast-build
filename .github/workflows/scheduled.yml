@@ -22,6 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Run Windows/Linux warmup (15 nodes) in parallel with macOS warmup (5 nodes)
+  # to fill all 20 concurrent runner slots without exceeding the 5-macOS limit.
   windows:
     name: Windows
     uses: ./.github/workflows/build_windows.yml
@@ -31,7 +33,7 @@ jobs:
       ref: main
       windows_x64: true
       windows_portable: true
-      nodes: "20"
+      nodes: "15"
       coordinators: "8"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
@@ -49,7 +51,7 @@ jobs:
       linux_x64: true
       vtest: false
       utest: false
-      nodes: "20"
+      nodes: "15"
       coordinators: "8"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
@@ -68,7 +70,7 @@ jobs:
       linux_x64: false
       vtest: false
       utest: true
-      nodes: "20"
+      nodes: "15"
       coordinators: "8"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: false
@@ -86,7 +88,7 @@ jobs:
       linux_x64: false
       vtest: true
       utest: false
-      nodes: "20"
+      nodes: "15"
       coordinators: "8"
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
@@ -97,8 +99,6 @@ jobs:
 
   macos_arm64:
     name: macOS (arm64)
-    needs: linux_vtest
-    if: ${{ !cancelled() }}
     uses: ./.github/workflows/build_macos.yml
     secrets: inherit
     with:

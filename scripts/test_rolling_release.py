@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rolling_release as rr  # noqa: E402
@@ -65,6 +68,70 @@ class RollingReleaseTests(unittest.TestCase):
             rr.parse_asset_specs(["missing_equals"])
         with self.assertRaises(ValueError):
             rr.parse_asset_specs(["windows_portable="])
+
+    def test_cmd_publish_remerges_after_concurrent_overwrite(self) -> None:
+        state = {"body": "", "edits": 0}
+        concurrent_body = rr.render_release_body(
+            {
+                "macos_arm64": {
+                    "asset": "MuseScore-Studio-macOS-arm64.dmg",
+                    "sha": "060f3cbeb817",
+                    "build_number": "261228010",
+                    "updated_at": "2026-12-28 01:10",
+                }
+            }
+        )
+
+        def fake_subprocess_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=state["body"], stderr="")
+            if cmd[:3] == ["gh", "release", "upload"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[:3] == ["gh", "release", "edit"]:
+                notes_idx = cmd.index("--notes-file") + 1
+                with open(cmd[notes_idx], "r", encoding="utf-8") as fh:
+                    written_body = fh.read()
+                state["edits"] += 1
+                if state["edits"] == 1:
+                    # Simulate another OS lane overwriting the body right after our first edit.
+                    state["body"] = concurrent_body
+                else:
+                    state["body"] = written_body
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            asset_path = os.path.join(tmpdir, "MuseScore-Studio-Windows-x64.zip")
+            with open(asset_path, "wb") as fh:
+                fh.write(b"zip")
+
+            with (
+                mock.patch.object(rr.subprocess, "run", side_effect=fake_subprocess_run),
+                mock.patch("time.sleep", return_value=None),
+            ):
+                rc = rr.main(
+                    [
+                        "--mode",
+                        "publish",
+                        "--repo",
+                        "bakajikara/musescore-fast-build",
+                        "--tag",
+                        "nightly",
+                        "--sha",
+                        "060f3cbeb817",
+                        "--build-number",
+                        "261228010",
+                        "--asset",
+                        f"windows_x64={asset_path}",
+                    ]
+                )
+
+        self.assertEqual(rc, 0)
+        final_manifest = rr.parse_manifest(state["body"])
+        self.assertIn("macos_arm64", final_manifest)
+        self.assertIn("windows_x64", final_manifest)
+        self.assertEqual(final_manifest["windows_x64"]["asset"], "MuseScore-Studio-Windows-x64.zip")
+        self.assertGreaterEqual(state["edits"], 2)
 
 
 if __name__ == "__main__":
