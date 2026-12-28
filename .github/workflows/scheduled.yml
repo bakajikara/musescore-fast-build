@@ -34,6 +34,7 @@ jobs:
       windows_x64: true
       windows_portable: true
       nodes: 15
+      expand_nodes: 20
       coordinators: 8
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
@@ -53,6 +54,7 @@ jobs:
       utest: true
       vtest: true
       nodes: 15
+      expand_nodes: 20
       coordinators: 8
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}
       publish_release: true
@@ -76,3 +78,11 @@ jobs:
       publish_release: true
       release_tag: nightly
       upload_build_artifacts: false
+
+  # When macOS finishes while Windows/Linux is still compiling, dispatch up to 5 bonus workers.
+  reinforce:
+    name: Reinforce
+    needs: macos
+    if: ${{ !cancelled() && (needs.macos.result == 'success' || needs.macos.result == 'failure') }}
+    uses: ./.github/workflows/reinforce.yml
+    secrets: inherit

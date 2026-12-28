@@ -93,6 +93,7 @@ jobs:
       windows_portable: ${{ inputs.windows_portable }}
       windows_x64: ${{ inputs.windows_x64 }}
       nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 15 || 20 }}
+      expand_nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 20 || 0 }}
       coordinators: 8
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
@@ -111,6 +112,7 @@ jobs:
       vtest: ${{ inputs.vtest && !inputs.run_vtest }}
       utest: ${{ inputs.utest && !inputs.run_utest }}
       nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 15 || 20 }}
+      expand_nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 20 || 0 }}
       coordinators: 8
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
@@ -132,6 +134,7 @@ jobs:
       utest: true
       run_utest: true
       nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 15 || 20 }}
+      expand_nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 20 || 0 }}
       coordinators: 8
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
@@ -150,6 +153,7 @@ jobs:
       repository: ${{ inputs.repository }}
       ref: ${{ inputs.ref }}
       nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 15 || 20 }}
+      expand_nodes: ${{ (inputs.macos_arm64 || inputs.macos_x86_64) && 20 || 0 }}
       coordinators: 8
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
@@ -170,3 +174,11 @@ jobs:
       clean_cache: ${{ inputs.clean_cache }}
       skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
       release_tag: ${{ inputs.release_tag }}
+
+  # When macOS finishes while Windows/Linux is still compiling, dispatch up to 5 bonus workers.
+  reinforce:
+    name: Reinforce
+    needs: macos
+    if: ${{ !cancelled() && (needs.macos.result == 'success' || needs.macos.result == 'failure') && (inputs.windows_portable || inputs.windows_x64 || inputs.linux_x64 || inputs.vtest || inputs.utest || inputs.run_utest || inputs.run_vtest) }}
+    uses: ./.github/workflows/reinforce.yml
+    secrets: inherit

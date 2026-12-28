@@ -86,6 +86,11 @@ on:
         type: number
         default: 20
         required: false
+      expand_nodes:
+        description: "Optional expanded runner count when macOS lane finishes early"
+        type: number
+        default: 0
+        required: false
       coordinators:
         description: "Number of sharded FASTBuild coordinators (K, 1-nodes)"
         type: number
@@ -187,6 +192,7 @@ jobs:
       total_nodes: ${{ steps.resolve.outputs.total_nodes }}
       coordinator_count: ${{ steps.resolve.outputs.coordinator_count }}
       worker_count: ${{ steps.resolve.outputs.worker_count }}
+      bonus_slots: ${{ steps.resolve.outputs.bonus_slots }}
       node_matrix: ${{ steps.resolve.outputs.node_matrix }}
     steps:
       - name: Resolve target ref, Qt version, and build targets
@@ -198,6 +204,7 @@ jobs:
           INPUT_PORTABLE: ${{ inputs.windows_portable }}
           INPUT_X64: ${{ inputs.windows_x64 }}
           INPUT_NODES: ${{ inputs.nodes }}
+          INPUT_EXPAND_NODES: ${{ inputs.expand_nodes }}
           INPUT_COORDINATORS: ${{ inputs.coordinators }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
@@ -543,6 +550,25 @@ jobs:
           fi
 
           if [ "$HAS_TAILSCALE" = "true" ] && [ "$REQUESTED_NODES" -gt 1 ]; then
+            RAW_EXPAND="${INPUT_EXPAND_NODES:-0}"
+            EXPAND_NODES="${RAW_EXPAND%%.*}"
+            if ! [[ "$EXPAND_NODES" =~ ^[0-9]+$ ]] || [ "$EXPAND_NODES" -le "$REQUESTED_NODES" ]; then
+              EXPAND_NODES="0"
+            elif [ "$EXPAND_NODES" -gt 20 ]; then
+              EXPAND_NODES="20"
+            fi
+            if [ "$EXPAND_NODES" -gt "$REQUESTED_NODES" ]; then
+              BW_SCRIPT=$(mktemp)
+              if gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/bonus_workers.py?ref=${GITHUB_SHA}" --jq '.content' | base64 -d > "$BW_SCRIPT" 2>/dev/null; then
+                NEW_NODES=$(python3 "$BW_SCRIPT" --mode check-expand --wait-lane "macOS" --requested-nodes "$REQUESTED_NODES" --expand-nodes "$EXPAND_NODES" || echo "$REQUESTED_NODES")
+                if [[ "$NEW_NODES" =~ ^[0-9]+$ ]] && [ "$NEW_NODES" -gt "$REQUESTED_NODES" ]; then
+                  echo "macOS lane already completed; expanding Windows runners ${REQUESTED_NODES} -> ${NEW_NODES}."
+                  REQUESTED_NODES="$NEW_NODES"
+                fi
+              fi
+              rm -f "$BW_SCRIPT"
+            fi
+
             DIST_ENABLED="true"
             TOTAL_NODES="$REQUESTED_NODES"
             COORDINATOR_COUNT="$REQUESTED_COORDS"
@@ -553,6 +579,13 @@ jobs:
               COORDINATOR_COUNT="$TOTAL_NODES"
             fi
             WORKER_COUNT=$((TOTAL_NODES - COORDINATOR_COUNT))
+            BONUS_SLOTS="0"
+            if [ "$EXPAND_NODES" -gt "$TOTAL_NODES" ]; then
+              BONUS_SLOTS=$((EXPAND_NODES - TOTAL_NODES))
+              if [ "$BONUS_SLOTS" -gt 5 ]; then
+                BONUS_SLOTS="5"
+              fi
+            fi
             NODE_WIDTH=${#TOTAL_NODES}
             NODE_MATRIX=$(jq -cn --argjson n "$TOTAL_NODES" --argjson w "$NODE_WIDTH" '
               [range(1; $n + 1) | tostring | if length < $w then ("0" * ($w - length)) + . else . end]
@@ -562,6 +595,7 @@ jobs:
             TOTAL_NODES="1"
             COORDINATOR_COUNT="1"
             WORKER_COUNT="0"
+            BONUS_SLOTS="0"
             NODE_MATRIX='["1"]'
           fi
 
@@ -591,11 +625,12 @@ jobs:
             echo "total_nodes=${TOTAL_NODES}"
             echo "coordinator_count=${COORDINATOR_COUNT}"
             echo "worker_count=${WORKER_COUNT}"
+            echo "bonus_slots=${BONUS_SLOTS}"
             echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
           echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, targets=${TARGETS_CSV}, is_base=${IS_BASE_BRANCH}, publish_release=${PUBLISH_RELEASE}), Qt ${QT_VERSION}, should_build=${SHOULD_BUILD}"
-          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, tailscale_secrets=${HAS_TAILSCALE}"
+          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, bonus_slots=${BONUS_SLOTS}, tailscale_secrets=${HAS_TAILSCALE}"
 
   node:
     name: node (${{ matrix.node }}/${{ needs.prepare.outputs.total_nodes }})
@@ -859,6 +894,7 @@ jobs:
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
+          BONUS_SLOTS: ${{ needs.prepare.outputs.bonus_slots }}
           ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
           OTHER_SECONDARY_IPS: ${{ steps.elect.outputs.other_secondary_ips }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
@@ -885,6 +921,7 @@ jobs:
           cp ./_ci/scripts/upstream_setup.py "${RUNNER_TEMP}/upstream_setup.py"
           cp ./_ci/scripts/fbuild_delta_cache.py "${RUNNER_TEMP}/fbuild_delta_cache.py"
           cp ./_ci/scripts/rolling_release.py "${RUNNER_TEMP}/rolling_release.py"
+          cp ./_ci/scripts/bonus_workers.py "${RUNNER_TEMP}/bonus_workers.py"
 
           # Snapshot pure base FASTBuild files before overlaying any branch delta cache.
           if [ "$IS_BASE_BRANCH" != "true" ]; then
@@ -1082,12 +1119,13 @@ jobs:
 
           out_file = sys.argv[1]
           shard_count = int(os.environ.get("SHARD_COUNT") or "1")
+          bonus_slots = int(os.environ.get("BONUS_SLOTS") or "0")
           assigned_raw = os.environ.get("ASSIGNED_WORKER_HOSTS", "").strip()
           assigned_order = [h.strip().lower() for h in assigned_raw.split(",") if h.strip()]
           assigned_set = set(assigned_order)
           extra_sec_ips = [ip.strip() for ip in os.environ.get("OTHER_SECONDARY_IPS", "").split(",") if ip.strip()]
 
-          if shard_count > 1 and not assigned_order and not extra_sec_ips:
+          if shard_count > 1 and not assigned_order and not extra_sec_ips and bonus_slots <= 0:
               print("No workers assigned to this shard; building locally on coordinator.")
               sys.exit(0)
 
@@ -1140,12 +1178,18 @@ jobs:
               if ip not in ordered_ips:
                   ordered_ips.append(ip)
 
+          bonus_hosts = [f"fbn-bonus-{idx}.fbn" for idx in range(1, max(0, bonus_slots) + 1)]
+          for bh in bonus_hosts:
+              if bh not in ordered_ips:
+                  ordered_ips.append(bh)
+
           if not ordered_ips:
               print("::warning::No FASTBuild workers reachable; falling back to local build")
               sys.exit(0)
 
           workers_env = ";".join(ordered_ips)
-          print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow) in {time.time() - start:.1f}s: {workers_env}")
+          bonus_note = f", +{len(bonus_hosts)} bonus slots" if bonus_hosts else ""
+          print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow{bonus_note}) in {time.time() - start:.1f}s: {workers_env}")
           with open(out_file, "w", encoding="utf-8") as fh:
               fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
           PY
@@ -1274,6 +1318,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          BONUS_SLOTS: ${{ needs.prepare.outputs.bonus_slots }}
+          NODE_PREFIX: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-
           TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           SHARD_INDEX: ${{ steps.elect.outputs.shard_index }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
@@ -1327,8 +1373,23 @@ jobs:
           IF EXIST "%RUNNER_TEMP%\lrelease-save.log" DEL /F /Q "%RUNNER_TEMP%\lrelease-save.log"
           SET SYNC_STARTED=false
           SET SYNC_LOG=%RUNNER_TEMP%\shard-sync.log
+          SET BONUS_WATCH_LOG=%RUNNER_TEMP%\bonus-workers-watch.log
+          SET BONUS_WATCH_STOP=%RUNNER_TEMP%\bonus-workers.stop
+          IF EXIST "%BONUS_WATCH_LOG%" DEL /F /Q "%BONUS_WATCH_LOG%"
+          IF EXIST "%BONUS_WATCH_STOP%" DEL /F /Q "%BONUS_WATCH_STOP%"
           SET /A EXPECTED_SECONDARIES=%SHARD_COUNT%-1
 
+          IF NOT "%DIST_ENABLED%"=="true" GOTO AFTER_START_BONUS_WATCH
+          IF NOT DEFINED BONUS_SLOTS GOTO AFTER_START_BONUS_WATCH
+          IF "%BONUS_SLOTS%"=="0" GOTO AFTER_START_BONUS_WATCH
+          start "" /B /D "%REPO_ROOT%" python3 "%RUNNER_TEMP%\bonus_workers.py" ^
+            --mode watch ^
+            --node-prefix "%NODE_PREFIX%" ^
+            --max-slots %BONUS_SLOTS% ^
+            --fbuild-port %FASTBUILD_PORT% ^
+            --stop-file "%BONUS_WATCH_STOP%" > "%BONUS_WATCH_LOG%" 2>&1
+
+          :AFTER_START_BONUS_WATCH
           IF NOT "%IS_PRIMARY%"=="true" GOTO AFTER_START_SYNC
           IF NOT "%DIST_ENABLED%"=="true" GOTO AFTER_START_SYNC
           start "" /B /D "%REPO_ROOT%" python3 "%RUNNER_TEMP%\shard_sync.py" ^
@@ -1337,6 +1398,7 @@ jobs:
             --expected-shards %EXPECTED_SECONDARIES% ^
             --stage-dir "%STAGE_DIR%" ^
             --targets "%TARGETS_CSV%" ^
+            --build-job-name "%PRIMARY_JOB_NAME%" ^
             --fbuild-cache-dir "%FBUILD_CACHE_DIR%" ^
             --qmlcache-dir "%QMLCACHE_DIR%" ^
             --autogen-cache-dir "%AUTOGEN_CACHE_DIR%" > "%SYNC_LOG%" 2>&1
@@ -1361,6 +1423,7 @@ jobs:
           )
 
           :PRIMARY_SHUTDOWN
+          ECHO done> "%BONUS_WATCH_STOP%"
           cd /D "%REPO_ROOT%"
           IF EXIST "%REPO_ROOT%\build.release.prev" RMDIR /S /Q "%REPO_ROOT%\build.release.prev"
           IF "%SYNC_STARTED%"=="true" (
@@ -1370,14 +1433,28 @@ jobs:
             ECHO === Shard Sync Log ===
             type "%SYNC_LOG%"
           )
+          IF EXIST "%BONUS_WATCH_LOG%" (
+            FOR %%A IN ("%BONUS_WATCH_LOG%") DO IF %%~zA GTR 0 (
+              ECHO === Bonus Workers Log ===
+              type "%BONUS_WATCH_LOG%"
+            )
+          )
           exit /b 0
 
           :SECONDARY_SHUTDOWN
+          ECHO done> "%BONUS_WATCH_STOP%"
           cd /D "%REPO_ROOT%"
           IF EXIST "%REPO_ROOT%\build.release.prev" RMDIR /S /Q "%REPO_ROOT%\build.release.prev"
+          IF EXIST "%BONUS_WATCH_LOG%" (
+            FOR %%A IN ("%BONUS_WATCH_LOG%") DO IF %%~zA GTR 0 (
+              ECHO === Bonus Workers Log ===
+              type "%BONUS_WATCH_LOG%"
+            )
+          )
           exit /b 0
 
           :PRIMARY_FAIL
+          ECHO done> "%BONUS_WATCH_STOP%"
           taskkill /F /IM FBuildWorker.exe >nul 2>&1
           cd /D "%REPO_ROOT%"
           IF EXIST "%REPO_ROOT%\build.release.prev" RMDIR /S /Q "%REPO_ROOT%\build.release.prev"

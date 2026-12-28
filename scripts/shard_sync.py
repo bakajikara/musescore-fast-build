@@ -366,6 +366,7 @@ def start_sync_server(
     autogen_cache_dir: str = "",
     stage_dir: str = "",
     target_fbuild_caches: dict[str, str] | None = None,
+    primary_job_name: str = "",
 ) -> ReusableThreadingHTTPServer:
     """Start the Primary HTTP receiver listening on TCP port."""
     shutdown_flag = threading.Event()
@@ -389,7 +390,10 @@ def start_sync_server(
                 self._send_json(200, {"ok": True})
                 return
             if parsed.path == "/status":
-                self._send_json(200, {"ok": True, "done": state.is_done()})
+                payload: dict[str, Any] = {"ok": True, "done": state.is_done()}
+                if primary_job_name:
+                    payload["primary_job_name"] = primary_job_name
+                self._send_json(200, payload)
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -1120,6 +1124,7 @@ def main() -> int:
             autogen_cache_dir=args.autogen_cache_dir,
             stage_dir=args.stage_dir,
             target_fbuild_caches=target_caches,
+            primary_job_name=args.build_job_name,
         )
         targets_label = f", targets={','.join(targets)}" if targets else ""
         print(

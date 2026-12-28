@@ -1,0 +1,250 @@
+name: "Reinforce Workers"
+
+on:
+  workflow_call:
+    inputs:
+      max_nodes:
+        description: "Maximum total concurrent runner slots to target"
+        type: number
+        default: 20
+        required: false
+      max_bonus:
+        description: "Maximum reinforcement workers to spawn after macOS completes"
+        type: number
+        default: 5
+        required: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  FASTBUILD_VERSION: "1.21"
+  FASTBUILD_PORT: "31264"
+  CONTROL_PORT: "31265"
+
+jobs:
+  plan:
+    name: Plan reinforcement
+    if: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      target_os: ${{ steps.plan.outputs.target_os }}
+      target_lane: ${{ steps.plan.outputs.target_lane }}
+      bonus_count: ${{ steps.plan.outputs.bonus_count }}
+      node_matrix: ${{ steps.plan.outputs.node_matrix }}
+    steps:
+      - name: Checkout reinforcement helper
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts/bonus_workers.py
+
+      - name: Inspect active build lanes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_MAX_NODES: ${{ inputs.max_nodes }}
+          INPUT_MAX_BONUS: ${{ inputs.max_bonus }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bonus_workers.py \
+            --mode plan \
+            --max-nodes "${INPUT_MAX_NODES:-20}" \
+            --max-bonus "${INPUT_MAX_BONUS:-5}" \
+            --settle-seconds 25
+
+  linux_worker:
+    name: Linux bonus (${{ matrix.node }}/${{ needs.plan.outputs.bonus_count }})
+    needs: plan
+    if: needs.plan.outputs.target_os == 'linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.node_matrix) }}
+    env:
+      FASTBUILD_TEMP_PATH: /home/runner/work/_fbtmp
+    steps:
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: fbn-lin-${{ github.run_id }}-${{ github.run_attempt }}-bonus-${{ matrix.node }}
+
+      - name: Checkout sync helpers
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts/bonus_workers.py
+            scripts/shard_sync.py
+
+      - name: Run FBuildWorker until active Linux build completes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_PREFIX: fbn-lin-${{ github.run_id }}-${{ github.run_attempt }}-
+          TARGET_LANE: ${{ needs.plan.outputs.target_lane }}
+        run: |
+          set -euo pipefail
+
+          FBUILD_DIR="${RUNNER_TEMP}/fastbuild"
+          LOG_FILE="${RUNNER_TEMP}/fbuildworker-bonus.log"
+          mkdir -p "$FBUILD_DIR" "$FASTBUILD_TEMP_PATH"
+
+          curl -fsSL --connect-timeout 15 --speed-time 20 --speed-limit 51200 --max-time 180 \
+            --retry 3 --retry-delay 2 \
+            -o "${RUNNER_TEMP}/fastbuild.zip" \
+            "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Linux-x64-v${FASTBUILD_VERSION}.zip"
+          unzip -oq "${RUNNER_TEMP}/fastbuild.zip" -d "$FBUILD_DIR"
+
+          FBUILD_WORKER_EXE=$(find "$FBUILD_DIR" -iname "fbuildworker" -type f -print -quit)
+          if [ -z "$FBUILD_WORKER_EXE" ]; then
+            echo "::error::fbuildworker not found in extracted archive"
+            exit 1
+          fi
+          chmod +x "$FBUILD_WORKER_EXE"
+
+          cleanup() {
+            echo "Stopping bonus fbuildworker..."
+            if [ -n "${WORKER_PID:-}" ]; then
+              kill "$WORKER_PID" >/dev/null 2>&1 || true
+            fi
+            if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
+              echo "=== fbuildworker log (last 30 lines) ==="
+              tail -n 30 "$LOG_FILE" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          "$FBUILD_WORKER_EXE" -cpus=100% -mode=dedicated > "$LOG_FILE" 2>&1 &
+          WORKER_PID=$!
+
+          python3 - "${FASTBUILD_PORT}" <<'PY'
+          import socket
+          import sys
+          import time
+
+          port = int(sys.argv[1])
+          deadline = time.time() + 15.0
+          while time.time() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                      print(f"Bonus fbuildworker listening on TCP {port}")
+                      sys.exit(0)
+              except OSError:
+                  time.sleep(0.5)
+          print(f"::error::Bonus fbuildworker did not listen on TCP {port} within 15s")
+          sys.exit(1)
+          PY
+
+          python3 scripts/bonus_workers.py \
+            --mode wait-primary \
+            --node-prefix "$NODE_PREFIX" \
+            --control-port "$CONTROL_PORT" \
+            --target-lane "$TARGET_LANE" \
+            --discover-timeout 300 \
+            --timeout 2400
+
+  windows_worker:
+    name: Windows bonus (${{ matrix.node }}/${{ needs.plan.outputs.bonus_count }})
+    needs: plan
+    if: needs.plan.outputs.target_os == 'windows'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.node_matrix) }}
+    env:
+      FASTBUILD_TEMP_PATH: D:\a\.fbtmp
+    steps:
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          hostname: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-bonus-${{ matrix.node }}
+
+      - name: Checkout sync helpers
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts/bonus_workers.py
+            scripts/shard_sync.py
+
+      - name: Run FBuildWorker until active Windows build completes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_PREFIX: fbn-win-${{ github.run_id }}-${{ github.run_attempt }}-
+          TARGET_LANE: ${{ needs.plan.outputs.target_lane }}
+        run: |
+          set -euo pipefail
+
+          # Allow inbound TCP 31264-31270 for FASTBuild remote compilation.
+          netsh advfirewall firewall add rule \
+            name="FASTBuild Cluster" \
+            dir=in \
+            action=allow \
+            protocol=TCP \
+            localport="31264-31270" \
+            profile=any >/dev/null
+
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          FBUILD_DIR="${TEMP_POSIX}/fastbuild"
+          LOG_FILE="${TEMP_POSIX}/fbuildworker-bonus.log"
+          mkdir -p "$FBUILD_DIR" "$(cygpath -u "$FASTBUILD_TEMP_PATH")"
+
+          curl -fsSL --connect-timeout 15 --speed-time 20 --speed-limit 51200 --max-time 180 \
+            --retry 3 --retry-delay 2 \
+            -o "${TEMP_POSIX}/fastbuild.zip" \
+            "https://www.fastbuild.org/downloads/v${FASTBUILD_VERSION}/FASTBuild-Windows-x64-v${FASTBUILD_VERSION}.zip"
+          7z x -y "${TEMP_POSIX}/fastbuild.zip" "-o$(cygpath -w "$FBUILD_DIR")" >/dev/null
+
+          FBUILD_WORKER_EXE=$(find "$FBUILD_DIR" -iname "FBuildWorker.exe" -print -quit)
+          if [ -z "$FBUILD_WORKER_EXE" ]; then
+            echo "::error::FBuildWorker.exe not found in extracted archive"
+            exit 1
+          fi
+
+          cleanup() {
+            echo "Stopping bonus FBuildWorker..."
+            taskkill //F //IM FBuildWorker.exe >/dev/null 2>&1 || true
+            if [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
+              echo "=== FBuildWorker log (last 30 lines) ==="
+              tail -n 30 "$LOG_FILE" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          "$FBUILD_WORKER_EXE" -console -cpus=100% -mode=dedicated -nosubprocess > "$LOG_FILE" 2>&1 &
+
+          python3 - "${FASTBUILD_PORT}" <<'PY'
+          import socket
+          import sys
+          import time
+
+          port = int(sys.argv[1])
+          deadline = time.time() + 15.0
+          while time.time() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                      print(f"Bonus FBuildWorker listening on TCP {port}")
+                      sys.exit(0)
+              except OSError:
+                  time.sleep(0.5)
+          print(f"::error::Bonus FBuildWorker did not listen on TCP {port} within 15s")
+          sys.exit(1)
+          PY
+
+          python3 scripts/bonus_workers.py \
+            --mode wait-primary \
+            --node-prefix "$NODE_PREFIX" \
+            --control-port "$CONTROL_PORT" \
+            --target-lane "$TARGET_LANE" \
+            --discover-timeout 300 \
+            --timeout 2400

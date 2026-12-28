@@ -81,6 +81,11 @@ on:
         type: number
         default: 20
         required: false
+      expand_nodes:
+        description: "Optional expanded runner count when macOS lane finishes early"
+        type: number
+        default: 0
+        required: false
       coordinators:
         description: "Number of sharded FASTBuild & vtest coordinators (K, 1-nodes)"
         type: number
@@ -194,6 +199,7 @@ jobs:
       run_vtest: true
       upload_vtest_pngs_artifact: ${{ needs.plan.outputs.ref_artifact }}
       nodes: ${{ inputs.nodes }}
+      expand_nodes: ${{ inputs.expand_nodes }}
       coordinators: ${{ inputs.coordinators }}
       base_ref: ${{ inputs.base_ref }}
       qt_version: ${{ inputs.qt_version }}
@@ -219,6 +225,7 @@ jobs:
       vtest_compare_tag: ${{ needs.plan.outputs.compare_tag }}
       vtest_reference_artifact: ${{ needs.plan.outputs.ref_artifact }}
       nodes: ${{ inputs.nodes }}
+      expand_nodes: ${{ inputs.expand_nodes }}
       coordinators: ${{ inputs.coordinators }}
       base_ref: ${{ inputs.base_ref }}
       qt_version: ${{ inputs.qt_version }}

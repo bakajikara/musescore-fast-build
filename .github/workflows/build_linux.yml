@@ -96,6 +96,11 @@ on:
         type: number
         default: 20
         required: false
+      expand_nodes:
+        description: "Optional expanded runner count when macOS lane finishes early"
+        type: number
+        default: 0
+        required: false
       coordinators:
         description: "Number of sharded FASTBuild coordinators (K, 1-nodes)"
         type: number
@@ -243,6 +248,7 @@ jobs:
       total_nodes: ${{ steps.resolve.outputs.total_nodes }}
       coordinator_count: ${{ steps.resolve.outputs.coordinator_count }}
       worker_count: ${{ steps.resolve.outputs.worker_count }}
+      bonus_slots: ${{ steps.resolve.outputs.bonus_slots }}
       node_matrix: ${{ steps.resolve.outputs.node_matrix }}
     steps:
       - name: Resolve target ref, Qt version, and Linux build targets
@@ -255,6 +261,7 @@ jobs:
           INPUT_VTEST: ${{ inputs.vtest }}
           INPUT_UTEST: ${{ inputs.utest }}
           INPUT_NODES: ${{ inputs.nodes }}
+          INPUT_EXPAND_NODES: ${{ inputs.expand_nodes }}
           INPUT_COORDINATORS: ${{ inputs.coordinators }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
@@ -583,6 +590,25 @@ jobs:
           fi
 
           if [ "$HAS_TAILSCALE" = "true" ] && [ "$REQUESTED_NODES" -gt 1 ]; then
+            RAW_EXPAND="${INPUT_EXPAND_NODES:-0}"
+            EXPAND_NODES="${RAW_EXPAND%%.*}"
+            if ! [[ "$EXPAND_NODES" =~ ^[0-9]+$ ]] || [ "$EXPAND_NODES" -le "$REQUESTED_NODES" ]; then
+              EXPAND_NODES="0"
+            elif [ "$EXPAND_NODES" -gt 20 ]; then
+              EXPAND_NODES="20"
+            fi
+            if [ "$EXPAND_NODES" -gt "$REQUESTED_NODES" ]; then
+              BW_SCRIPT=$(mktemp)
+              if gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/bonus_workers.py?ref=${GITHUB_SHA}" --jq '.content' | base64 -d > "$BW_SCRIPT" 2>/dev/null; then
+                NEW_NODES=$(python3 "$BW_SCRIPT" --mode check-expand --wait-lane "macOS" --requested-nodes "$REQUESTED_NODES" --expand-nodes "$EXPAND_NODES" || echo "$REQUESTED_NODES")
+                if [[ "$NEW_NODES" =~ ^[0-9]+$ ]] && [ "$NEW_NODES" -gt "$REQUESTED_NODES" ]; then
+                  echo "macOS lane already completed; expanding Linux runners ${REQUESTED_NODES} -> ${NEW_NODES}."
+                  REQUESTED_NODES="$NEW_NODES"
+                fi
+              fi
+              rm -f "$BW_SCRIPT"
+            fi
+
             DIST_ENABLED="true"
             TOTAL_NODES="$REQUESTED_NODES"
             COORDINATOR_COUNT="$REQUESTED_COORDS"
@@ -593,6 +619,13 @@ jobs:
               COORDINATOR_COUNT="$TOTAL_NODES"
             fi
             WORKER_COUNT=$((TOTAL_NODES - COORDINATOR_COUNT))
+            BONUS_SLOTS="0"
+            if [ "$EXPAND_NODES" -gt "$TOTAL_NODES" ]; then
+              BONUS_SLOTS=$((EXPAND_NODES - TOTAL_NODES))
+              if [ "$BONUS_SLOTS" -gt 5 ]; then
+                BONUS_SLOTS="5"
+              fi
+            fi
             NODE_WIDTH=${#TOTAL_NODES}
             NODE_MATRIX=$(jq -cn --argjson n "$TOTAL_NODES" --argjson w "$NODE_WIDTH" '
               [range(1; $n + 1) | tostring | if length < $w then ("0" * ($w - length)) + . else . end]
@@ -602,6 +635,7 @@ jobs:
             TOTAL_NODES="1"
             COORDINATOR_COUNT="1"
             WORKER_COUNT="0"
+            BONUS_SLOTS="0"
             NODE_MATRIX='["1"]'
           fi
 
@@ -636,11 +670,12 @@ jobs:
             echo "total_nodes=${TOTAL_NODES}"
             echo "coordinator_count=${COORDINATOR_COUNT}"
             echo "worker_count=${WORKER_COUNT}"
+            echo "bonus_slots=${BONUS_SLOTS}"
             echo "node_matrix=${NODE_MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
           echo "Target: ${TARGET_REPO}@${TARGET_REF} (${SHORT_SHA}, targets=${TARGETS_CSV}, run_utest=${RUN_UTEST}, run_vtest=${RUN_VTEST}), Qt ${QT_VERSION}, should_build=${SHOULD_BUILD}"
-          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}"
+          echo "Cluster: dist=${DIST_ENABLED}, total_nodes=${TOTAL_NODES}, coordinators=${COORDINATOR_COUNT}, workers=${WORKER_COUNT}, bonus_slots=${BONUS_SLOTS}"
 
   node:
     name: node (${{ matrix.node }}/${{ needs.prepare.outputs.total_nodes }})
@@ -938,6 +973,7 @@ jobs:
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
           EXPECTED_WORKERS: ${{ needs.prepare.outputs.worker_count }}
+          BONUS_SLOTS: ${{ needs.prepare.outputs.bonus_slots }}
           ASSIGNED_WORKER_HOSTS: ${{ steps.elect.outputs.assigned_worker_hosts }}
           OTHER_SECONDARY_IPS: ${{ steps.elect.outputs.other_secondary_ips }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
@@ -973,6 +1009,7 @@ jobs:
           cp ./_ci/scripts/rolling_release.py "${RUNNER_TEMP}/rolling_release.py"
           cp ./_ci/scripts/dist_test_runner.py "${RUNNER_TEMP}/dist_test_runner.py"
           cp ./_ci/scripts/appdir_runtime_cache.py "${RUNNER_TEMP}/appdir_runtime_cache.py"
+          cp ./_ci/scripts/bonus_workers.py "${RUNNER_TEMP}/bonus_workers.py"
 
           if [ "$IS_BASE_BRANCH" != "true" ]; then
             if [ "$NEEDS_REL_CACHE" = "true" ]; then
@@ -1287,12 +1324,13 @@ jobs:
 
           out_file = sys.argv[1]
           shard_count = int(os.environ.get("SHARD_COUNT") or "1")
+          bonus_slots = int(os.environ.get("BONUS_SLOTS") or "0")
           assigned_raw = os.environ.get("ASSIGNED_WORKER_HOSTS", "").strip()
           assigned_order = [h.strip().lower() for h in assigned_raw.split(",") if h.strip()]
           assigned_set = set(assigned_order)
           extra_sec_ips = [ip.strip() for ip in os.environ.get("OTHER_SECONDARY_IPS", "").split(",") if ip.strip()]
 
-          if shard_count > 1 and not assigned_order and not extra_sec_ips:
+          if shard_count > 1 and not assigned_order and not extra_sec_ips and bonus_slots <= 0:
               print("No workers assigned to this shard; building locally on coordinator.")
               sys.exit(0)
 
@@ -1345,12 +1383,18 @@ jobs:
               if ip not in ordered_ips:
                   ordered_ips.append(ip)
 
+          bonus_hosts = [f"fbn-bonus-{idx}.fbn" for idx in range(1, max(0, bonus_slots) + 1)]
+          for bh in bonus_hosts:
+              if bh not in ordered_ips:
+                  ordered_ips.append(bh)
+
           if not ordered_ips:
               print("::warning::No FASTBuild workers reachable; falling back to local build")
               sys.exit(0)
 
           workers_env = ";".join(ordered_ips)
-          print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow) in {time.time() - start:.1f}s: {workers_env}")
+          bonus_note = f", +{len(bonus_hosts)} bonus slots" if bonus_hosts else ""
+          print(f"Discovered {len(ready)}/{expected} workers (+{len(extra_sec_ips)} secondary overflow{bonus_note}) in {time.time() - start:.1f}s: {workers_env}")
           with open(out_file, "w", encoding="utf-8") as fh:
               fh.write(f"FASTBUILD_WORKERS={workers_env}\n")
           PY
@@ -1551,6 +1595,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
+          BONUS_SLOTS: ${{ needs.prepare.outputs.bonus_slots }}
+          NODE_PREFIX: fbn-lin-${{ github.run_id }}-${{ github.run_attempt }}-
           TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           RUN_UTEST: ${{ needs.prepare.outputs.run_utest }}
           SHARD_INDEX: ${{ steps.elect.outputs.shard_index }}
@@ -1778,14 +1824,25 @@ jobs:
           EXPECTED_SECONDARIES=$((SHARD_COUNT - 1))
           SYNC_STARTED="false"
           PRIMARY_WORKER_PID=""
+          BONUS_WATCH_PID=""
           SYNC_LOG="${RUNNER_TEMP}/shard-sync.log"
+          BONUS_WATCH_LOG="${RUNNER_TEMP}/bonus-workers-watch.log"
+          BONUS_WATCH_STOP="${RUNNER_TEMP}/bonus-workers.stop"
           STAGE_DIR="${RUNNER_TEMP}/shard-stage"
-          rm -rf "$STAGE_DIR" "$SYNC_LOG" "${RUNNER_TEMP}/lrelease-save.log"
+          rm -rf "$STAGE_DIR" "$SYNC_LOG" "$BONUS_WATCH_LOG" "$BONUS_WATCH_STOP" "${RUNNER_TEMP}/lrelease-save.log"
 
-          cleanup_primary_sync() {
+          cleanup_build() {
             local rc=$?
             if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
               kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
+            fi
+            if [ -n "${BONUS_WATCH_PID:-}" ]; then
+              touch "$BONUS_WATCH_STOP" || true
+              kill "$BONUS_WATCH_PID" >/dev/null 2>&1 || true
+              if [ -s "$BONUS_WATCH_LOG" ]; then
+                echo "=== Bonus Workers Log ==="
+                cat "$BONUS_WATCH_LOG" || true
+              fi
             fi
             rm -rf "${REPO_ROOT}/build.debug.prev"
             if [ "$SYNC_STARTED" = "true" ]; then
@@ -1799,8 +1856,16 @@ jobs:
             fi
             return "$rc"
           }
-          if [ "$IS_PRIMARY" = "true" ]; then
-            trap cleanup_primary_sync EXIT
+          trap cleanup_build EXIT
+
+          if [ "$DIST_ENABLED" = "true" ] && [ "${BONUS_SLOTS:-0}" -gt 0 ]; then
+            python3 "${RUNNER_TEMP}/bonus_workers.py" \
+              --mode watch \
+              --node-prefix "$NODE_PREFIX" \
+              --max-slots "$BONUS_SLOTS" \
+              --fbuild-port "$FASTBUILD_PORT" \
+              --stop-file "$BONUS_WATCH_STOP" > "$BONUS_WATCH_LOG" 2>&1 &
+            BONUS_WATCH_PID=$!
           fi
 
           if [ "$IS_PRIMARY" = "true" ] && [ "$DIST_ENABLED" = "true" ]; then
@@ -1810,6 +1875,7 @@ jobs:
               --expected-shards "$EXPECTED_SECONDARIES" \
               --stage-dir "$STAGE_DIR" \
               --targets "$TARGETS_CSV" \
+              --build-job-name "$PRIMARY_JOB_NAME" \
               --target-fbuild-cache "linux_x64=${FBUILD_CACHE_REL_DIR}" \
               --target-fbuild-cache "utest=${FBUILD_CACHE_DBG_DIR}" \
               --target-fbuild-cache "vtest=${FBUILD_CACHE_DBG_DIR}" \
