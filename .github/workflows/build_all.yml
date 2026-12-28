@@ -22,7 +22,7 @@ on:
       windows_x64:
         description: "Build windows_x64 (standalone x64 package)"
         type: boolean
-        default: false
+        default: true
         required: false
       linux_x64:
         description: "Build linux_x64 (AppImage)"
@@ -37,7 +37,7 @@ on:
       macos_x86_64:
         description: "Build macos_x86_64 (Intel DMG)"
         type: boolean
-        default: false
+        default: true
         required: false
       vtest:
         description: "Build vtest (Visual Tests AppImage)"
