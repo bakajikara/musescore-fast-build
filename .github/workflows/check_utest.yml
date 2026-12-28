@@ -67,8 +67,8 @@ jobs:
       utest: true
       run_utest: true
       utest_regex: ${{ inputs.test_regex }}
-      nodes: ${{ inputs.nodes }}
-      coordinators: ${{ inputs.coordinators }}
+      nodes: ${{ fromJSON(format('{0}', inputs.nodes || 20)) }}
+      coordinators: ${{ fromJSON(format('{0}', inputs.coordinators || 8)) }}
       base_ref: ${{ inputs.base_ref }}
       qt_version: ${{ inputs.qt_version }}
       clean_cache: ${{ inputs.clean_cache }}

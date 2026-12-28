@@ -198,9 +198,9 @@ jobs:
       utest: false
       run_vtest: true
       upload_vtest_pngs_artifact: ${{ needs.plan.outputs.ref_artifact }}
-      nodes: ${{ inputs.nodes }}
-      expand_nodes: ${{ inputs.expand_nodes }}
-      coordinators: ${{ inputs.coordinators }}
+      nodes: ${{ fromJSON(format('{0}', inputs.nodes || 20)) }}
+      expand_nodes: ${{ fromJSON(format('{0}', inputs.expand_nodes || 0)) }}
+      coordinators: ${{ fromJSON(format('{0}', inputs.coordinators || 8)) }}
       base_ref: ${{ inputs.base_ref }}
       qt_version: ${{ inputs.qt_version }}
       clean_cache: ${{ inputs.clean_cache }}
@@ -224,9 +224,9 @@ jobs:
       run_vtest: true
       vtest_compare_tag: ${{ needs.plan.outputs.compare_tag }}
       vtest_reference_artifact: ${{ needs.plan.outputs.ref_artifact }}
-      nodes: ${{ inputs.nodes }}
-      expand_nodes: ${{ inputs.expand_nodes }}
-      coordinators: ${{ inputs.coordinators }}
+      nodes: ${{ fromJSON(format('{0}', inputs.nodes || 20)) }}
+      expand_nodes: ${{ fromJSON(format('{0}', inputs.expand_nodes || 0)) }}
+      coordinators: ${{ fromJSON(format('{0}', inputs.coordinators || 8)) }}
       base_ref: ${{ inputs.base_ref }}
       qt_version: ${{ inputs.qt_version }}
       clean_cache: ${{ inputs.clean_cache }}
