@@ -1,0 +1,2 @@
+# Exclude repository files from auto-generated GitHub release source archives.
+* export-ignore

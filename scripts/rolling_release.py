@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from typing import Any
 
 
@@ -55,9 +56,11 @@ def render_release_body(
     source_repo: str = "musescore/MuseScore",
     source_ref: str = "main",
     tag: str = "nightly",
+    release_repo: str = "",
 ) -> str:
     """Render a clean Markdown summary table plus embedded JSON manifest comment."""
     clean_tag = (tag or "").strip() or "nightly"
+    clean_release_repo = (release_repo or "").strip()
     if clean_tag == "nightly":
         header = f"Automated daily builds of `{source_repo}@{source_ref}`."
     else:
@@ -68,15 +71,24 @@ def render_release_body(
         "| Target | Asset | Commit | Build | Updated (UTC) |",
         "| :--- | :--- | :--- | :--- | :--- |",
     ]
+    encoded_tag = urllib.parse.quote(clean_tag, safe="")
     for target in sorted(manifest.keys()):
         entry = manifest[target]
         asset = entry.get("asset", "")
+        if asset and clean_release_repo:
+            encoded_asset = urllib.parse.quote(asset, safe="")
+            asset_url = f"https://github.com/{clean_release_repo}/releases/download/{encoded_tag}/{encoded_asset}"
+            asset_cell = f"[`{asset}`]({asset_url})"
+        elif asset:
+            asset_cell = f"`{asset}`"
+        else:
+            asset_cell = "-"
         sha = entry.get("sha", "")
         short_sha = sha[:12] if sha else ""
         commit_cell = f"[`{short_sha}`](https://github.com/{source_repo}/commit/{sha})" if sha else "-"
         build_num = entry.get("build_number", "-")
         updated = entry.get("updated_at", "-")
-        lines.append(f"| `{target}` | `{asset}` | {commit_cell} | `{build_num}` | `{updated}` |")
+        lines.append(f"| `{target}` | {asset_cell} | {commit_cell} | `{build_num}` | `{updated}` |")
 
     payload = json.dumps({"targets": manifest}, sort_keys=True, separators=(",", ":"))
     lines.append("")
@@ -215,6 +227,7 @@ def update_release_manifest(
             source_repo=source_repo,
             source_ref=source_ref,
             tag=tag,
+            release_repo=repo,
         )
 
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp:
@@ -307,6 +320,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         source_repo=args.source_repo,
         source_ref=args.source_ref,
         tag=args.tag,
+        release_repo=args.repo,
     )
     ensure_release_exists(args.repo, args.tag, release_title, new_body)
 

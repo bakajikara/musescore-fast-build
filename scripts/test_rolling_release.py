@@ -131,7 +131,35 @@ class RollingReleaseTests(unittest.TestCase):
         self.assertIn("macos_arm64", final_manifest)
         self.assertIn("windows_x64", final_manifest)
         self.assertEqual(final_manifest["windows_x64"]["asset"], "MuseScore-Studio-Windows-x64.zip")
+        self.assertIn(
+            "[`MuseScore-Studio-Windows-x64.zip`]"
+            "(https://github.com/bakajikara/musescore-fast-build/releases/download/nightly/MuseScore-Studio-Windows-x64.zip)",
+            state["body"],
+        )
         self.assertGreaterEqual(state["edits"], 2)
+
+    def test_render_release_body_links_assets_when_release_repo_provided(self) -> None:
+        manifest = {
+            "linux_x64": {
+                "asset": "MuseScore-Studio-Linux-x86_64.AppImage",
+                "sha": "5b04a45979bca030",
+                "build_number": "261228062",
+                "updated_at": "2026-12-28 06:28",
+            },
+        }
+        body = rr.render_release_body(
+            manifest=manifest,
+            source_repo="bakajikara/MuseScore",
+            source_ref="feat/cross-staff-chords",
+            tag="cross-staff-chords",
+            release_repo="bakajikara/musescore-fast-build",
+        )
+        self.assertIn(
+            "| `linux_x64` | [`MuseScore-Studio-Linux-x86_64.AppImage`]"
+            "(https://github.com/bakajikara/musescore-fast-build/releases/download/"
+            "cross-staff-chords/MuseScore-Studio-Linux-x86_64.AppImage) |",
+            body,
+        )
 
     def test_custom_tag_uses_branch_title_and_header(self) -> None:
         self.assertEqual(rr.default_release_title("nightly"), "MuseScore Studio Nightly (main)")
