@@ -133,6 +133,27 @@ class RollingReleaseTests(unittest.TestCase):
         self.assertEqual(final_manifest["windows_x64"]["asset"], "MuseScore-Studio-Windows-x64.zip")
         self.assertGreaterEqual(state["edits"], 2)
 
+    def test_custom_tag_uses_branch_title_and_header(self) -> None:
+        self.assertEqual(rr.default_release_title("nightly"), "MuseScore Studio Nightly (main)")
+        self.assertEqual(rr.default_release_title("pr-12345"), "MuseScore Studio (pr-12345)")
+
+        custom_body = rr.render_release_body(
+            manifest={},
+            source_repo="bakajikara/MuseScore",
+            source_ref="fix/chord-dots",
+            tag="pr-12345",
+        )
+        self.assertIn("Builds of `bakajikara/MuseScore@fix/chord-dots` (`pr-12345`).", custom_body)
+        self.assertNotIn("Automated daily builds", custom_body)
+
+        nightly_body = rr.render_release_body(
+            manifest={},
+            source_repo="musescore/MuseScore",
+            source_ref="main",
+            tag="nightly",
+        )
+        self.assertIn("Automated daily builds of `musescore/MuseScore@main`.", nightly_body)
+
 
 if __name__ == "__main__":
     unittest.main()

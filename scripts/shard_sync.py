@@ -231,6 +231,58 @@ def write_marker(path: str, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _validate_target_name(target: str) -> str:
+    """Validate and normalize a target identifier used in staging paths and query params."""
+    clean = (target or "").strip()
+    if not clean:
+        return ""
+    if "/" in clean or "\\" in clean or ".." in clean or clean in (".", ".."):
+        raise ValueError(f"invalid target name: {target}")
+    return clean
+
+
+def parse_target_cache_specs(specs: list[str]) -> dict[str, str]:
+    """Parse repeatable 'target=path' CLI mappings for per-target FASTBuild cache dirs."""
+    mapping: dict[str, str] = {}
+    for raw in specs:
+        if "=" not in raw:
+            raise ValueError(f"invalid --target-fbuild-cache spec (expected target=path): {raw}")
+        target, path = raw.split("=", 1)
+        clean_target = _validate_target_name(target)
+        clean_path = path.strip()
+        if not clean_target or not clean_path:
+            raise ValueError(f"invalid --target-fbuild-cache spec: {raw}")
+        mapping[clean_target] = clean_path
+    return mapping
+
+
+def apply_staged_libs(stage_dir: str, target: str, build_dir: str) -> int:
+    """Move all staged Secondary libraries for target into build_dir using atomic rename where possible."""
+    clean_target = _validate_target_name(target)
+    if not clean_target:
+        raise ValueError("target is required for apply_staged_libs")
+    libs_root = os.path.join(stage_dir, clean_target, "libs")
+    if not os.path.isdir(libs_root):
+        return 0
+
+    moved = 0
+    base_abs = os.path.abspath(libs_root)
+    for cur, _, filenames in os.walk(base_abs):
+        for fname in filenames:
+            src_path = os.path.join(cur, fname)
+            rel_posix = os.path.relpath(src_path, base_abs).replace("\\", "/")
+            dst_path = safe_target_path(build_dir, rel_posix)
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            try:
+                os.replace(src_path, dst_path)
+            except OSError:
+                shutil.move(src_path, dst_path)
+            moved += 1
+
+    shutil.rmtree(libs_root, ignore_errors=True)
+    return moved
+
+
 class SyncState:
     """Thread-safe tracker for expected Secondary library and cache uploads."""
 
@@ -239,20 +291,38 @@ class SyncState:
         expected_shards: int,
         libs_done_file: str = "",
         cache_done_file: str = "",
+        stage_dir: str = "",
+        targets: list[str] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.expected_shards = max(0, int(expected_shards))
         self.libs_done_file = libs_done_file
         self.cache_done_file = cache_done_file
-        self.libs_received: dict[int, dict[str, int]] = {}
-        self.cache_received: dict[int, dict[str, int]] = {}
+        self.stage_dir = stage_dir
+        self.libs_received: dict[str, dict[int, dict[str, int]]] = {}
+        self.cache_received: dict[str, dict[int, dict[str, int]]] = {}
 
         if self.expected_shards == 0:
-            if self.libs_done_file:
-                write_marker(self.libs_done_file, {"shards": {}})
-            if self.cache_done_file:
-                write_marker(self.cache_done_file, {"shards": {}})
+            if self.stage_dir and targets:
+                for raw_target in targets:
+                    clean_target = _validate_target_name(raw_target)
+                    if not clean_target:
+                        continue
+                    write_marker(self._marker_path(clean_target, "libs.done"), {"shards": {}})
+                    write_marker(self._marker_path(clean_target, "cache.done"), {"shards": {}})
+            else:
+                if self.libs_done_file:
+                    write_marker(self.libs_done_file, {"shards": {}})
+                if self.cache_done_file:
+                    write_marker(self.cache_done_file, {"shards": {}})
         self.done = False
+
+    def _marker_path(self, target: str, filename: str) -> str:
+        if self.stage_dir and target:
+            return os.path.join(self.stage_dir, target, filename)
+        if filename == "libs.done":
+            return self.libs_done_file
+        return self.cache_done_file
 
     def mark_done(self) -> None:
         with self._lock:
@@ -262,22 +332,28 @@ class SyncState:
         with self._lock:
             return self.done
 
-    def record_libs(self, shard: int, files: int, total_bytes: int) -> tuple[int, bool]:
+    def record_libs(self, shard: int, files: int, total_bytes: int, target: str = "") -> tuple[int, bool]:
+        key = _validate_target_name(target)
         with self._lock:
-            self.libs_received[shard] = {"files": files, "bytes": total_bytes}
-            count = len(self.libs_received)
+            bucket = self.libs_received.setdefault(key, {})
+            bucket[shard] = {"files": files, "bytes": total_bytes}
+            count = len(bucket)
             complete = count >= self.expected_shards
-            if complete and self.libs_done_file:
-                write_marker(self.libs_done_file, {"shards": self.libs_received})
+            marker = self._marker_path(key, "libs.done")
+            if complete and marker:
+                write_marker(marker, {"target": key, "shards": bucket})
             return count, complete
 
-    def record_cache(self, shard: int, files: int, total_bytes: int) -> tuple[int, bool]:
+    def record_cache(self, shard: int, files: int, total_bytes: int, target: str = "") -> tuple[int, bool]:
+        key = _validate_target_name(target)
         with self._lock:
-            self.cache_received[shard] = {"files": files, "bytes": total_bytes}
-            count = len(self.cache_received)
+            bucket = self.cache_received.setdefault(key, {})
+            bucket[shard] = {"files": files, "bytes": total_bytes}
+            count = len(bucket)
             complete = count >= self.expected_shards
-            if complete and self.cache_done_file:
-                write_marker(self.cache_done_file, {"shards": self.cache_received})
+            marker = self._marker_path(key, "cache.done")
+            if complete and marker:
+                write_marker(marker, {"target": key, "shards": bucket})
             return count, complete
 
 
@@ -288,9 +364,12 @@ def start_sync_server(
     qmlcache_dir: str,
     state: SyncState,
     autogen_cache_dir: str = "",
+    stage_dir: str = "",
+    target_fbuild_caches: dict[str, str] | None = None,
 ) -> ReusableThreadingHTTPServer:
     """Start the Primary HTTP receiver listening on TCP port."""
     shutdown_flag = threading.Event()
+    cache_map = dict(target_fbuild_caches or {})
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -337,35 +416,58 @@ def start_sync_server(
                 return
             shard_idx = int(shard_vals[0])
 
+            raw_target = (params.get("target") or [""])[0]
+            try:
+                target_name = _validate_target_name(raw_target)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            target_label = f" [{target_name}]" if target_name else ""
+
             archive_encoding = (self.headers.get("X-Archive-Encoding") or "").strip().lower()
             t0 = time.monotonic()
             try:
                 if parsed.path == "/upload-libs":
+                    if stage_dir and target_name:
+                        libs_dest = os.path.join(stage_dir, target_name, "libs")
+                    else:
+                        libs_dest = build_dir
+                    if not libs_dest:
+                        self._send_json(400, {"error": "no destination configured for libs upload"})
+                        return
                     files, total_bytes = extract_tar_stream(
                         stream=self.rfile,
                         content_length=content_length,
                         dest_map={},
-                        default_dest=build_dir,
+                        default_dest=libs_dest,
                         skip_existing=False,
                         encoding=archive_encoding,
                     )
-                    count, complete = state.record_libs(shard_idx, files, total_bytes)
+                    count, complete = state.record_libs(shard_idx, files, total_bytes, target=target_name)
                     elapsed = time.monotonic() - t0
                     print(
-                        f"Received libs from shard {shard_idx} ({count}/{state.expected_shards}): "
+                        f"Received libs{target_label} from shard {shard_idx} ({count}/{state.expected_shards}): "
                         f"{files} files, {total_bytes / (1024 * 1024):.1f} MiB in {elapsed:.2f}s",
                         flush=True,
                     )
                     self._send_json(
                         200,
-                        {"ok": True, "shard": shard_idx, "files": files, "bytes": total_bytes, "complete": complete},
+                        {
+                            "ok": True,
+                            "target": target_name,
+                            "shard": shard_idx,
+                            "files": files,
+                            "bytes": total_bytes,
+                            "complete": complete,
+                        },
                     )
                     return
 
                 if parsed.path == "/upload-cache":
                     dest_map: dict[str, str] = {}
-                    if fbuild_cache_dir:
-                        dest_map["fbuild"] = fbuild_cache_dir
+                    resolved_fbuild = cache_map.get(target_name, fbuild_cache_dir)
+                    if resolved_fbuild:
+                        dest_map["fbuild"] = resolved_fbuild
                     if qmlcache_dir:
                         dest_map["qmlcache"] = qmlcache_dir
                     if autogen_cache_dir:
@@ -378,22 +480,33 @@ def start_sync_server(
                         skip_existing=True,
                         encoding=archive_encoding,
                     )
-                    count, complete = state.record_cache(shard_idx, files, total_bytes)
+                    count, complete = state.record_cache(shard_idx, files, total_bytes, target=target_name)
                     elapsed = time.monotonic() - t0
                     print(
-                        f"Received cache delta from shard {shard_idx} ({count}/{state.expected_shards}): "
+                        f"Received cache delta{target_label} from shard {shard_idx} ({count}/{state.expected_shards}): "
                         f"{files} files, {total_bytes / (1024 * 1024):.1f} MiB in {elapsed:.2f}s",
                         flush=True,
                     )
                     self._send_json(
                         200,
-                        {"ok": True, "shard": shard_idx, "files": files, "bytes": total_bytes, "complete": complete},
+                        {
+                            "ok": True,
+                            "target": target_name,
+                            "shard": shard_idx,
+                            "files": files,
+                            "bytes": total_bytes,
+                            "complete": complete,
+                        },
                     )
                     return
 
                 self._send_json(404, {"error": "unknown endpoint"})
             except Exception as exc:  # noqa: BLE001
-                print(f"Error handling {parsed.path} from shard {shard_idx}: {exc}", file=sys.stderr, flush=True)
+                print(
+                    f"Error handling {parsed.path}{target_label} from shard {shard_idx}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 self._send_json(500, {"error": str(exc)})
 
         def log_message(self, format: str, *args: Any) -> None:
@@ -463,8 +576,10 @@ def send_libs(
     build_dir: str,
     retry_sec: float = 120.0,
     build_job_name: str = "",
+    target: str = "",
 ) -> dict[str, Any]:
     """Archive this shard's .lib/.a outputs (preferring multi-threaded zstd) and upload to Primary."""
+    clean_target = _validate_target_name(target)
     with open(manifest_path, "r", encoding="utf-8") as fh:
         manifest = json.load(fh)
     libraries = manifest.get("libraries") or []
@@ -520,18 +635,22 @@ def send_libs(
         tar_mb = os.path.getsize(tar_path) / (1024 * 1024)
         raw_mb = raw_bytes / (1024 * 1024)
         t_pack = time.monotonic() - t0
+        endpoint = f"/upload-libs?shard={shard_idx}"
+        if clean_target:
+            endpoint += f"&target={urllib.parse.quote(clean_target, safe='')}"
         resp = post_tar_file(
             primary_ip=primary_ip,
             port=port,
-            endpoint=f"/upload-libs?shard={shard_idx}",
+            endpoint=endpoint,
             tar_path=tar_path,
             retry_sec=retry_sec,
             archive_encoding=archive_encoding,
         )
         t_total = time.monotonic() - t0
         job_label = f" (job '{build_job_name}')" if build_job_name else ""
+        target_label = f" [{clean_target}]" if clean_target else ""
         print(
-            f"Uploaded shard {shard_idx} libs to {primary_ip}:{port}{job_label}: "
+            f"Uploaded shard {shard_idx} libs{target_label} to {primary_ip}:{port}{job_label}: "
             f"{added} files ({raw_mb:.1f} MiB -> {tar_mb:.1f} MiB {enc_label}, pack {t_pack:.2f}s, total {t_total:.2f}s)",
             flush=True,
         )
@@ -583,8 +702,10 @@ def send_cache_delta(
     retry_sec: float = 60.0,
     autogen_cache_dir: str = "",
     build_job_name: str = "",
+    target: str = "",
 ) -> dict[str, Any]:
     """Upload only newly created FASTBuild, qmlcachegen, and autogen cache files to Primary."""
+    clean_target = _validate_target_name(target)
     before_fbuild: set[str] = set()
     before_qml: set[str] = set()
     before_autogen: set[str] = set()
@@ -623,17 +744,21 @@ def send_cache_delta(
                     added += 1
 
         tar_mb = os.path.getsize(tar_path) / (1024 * 1024)
+        endpoint = f"/upload-cache?shard={shard_idx}"
+        if clean_target:
+            endpoint += f"&target={urllib.parse.quote(clean_target, safe='')}"
         resp = post_tar_file(
             primary_ip=primary_ip,
             port=port,
-            endpoint=f"/upload-cache?shard={shard_idx}",
+            endpoint=endpoint,
             tar_path=tar_path,
             retry_sec=retry_sec,
         )
         elapsed = time.monotonic() - t0
         job_label = f" (job '{build_job_name}')" if build_job_name else ""
+        target_label = f" [{clean_target}]" if clean_target else ""
         print(
-            f"Uploaded shard {shard_idx} cache delta to {primary_ip}:{port}{job_label}: "
+            f"Uploaded shard {shard_idx} cache delta{target_label} to {primary_ip}:{port}{job_label}: "
             f"{added} new files ({tar_mb:.1f} MiB in {elapsed:.2f}s)",
             flush=True,
         )
@@ -944,6 +1069,7 @@ def main() -> int:
             "receive",
             "wait-ready",
             "send-libs",
+            "apply-libs",
             "snapshot-cache",
             "send-cache",
             "wait",
@@ -957,6 +1083,10 @@ def main() -> int:
     parser.add_argument("--shard", type=int, default=1)
     parser.add_argument("--expected-shards", type=int, default=0)
     parser.add_argument("--build-dir", default="")
+    parser.add_argument("--stage-dir", default="")
+    parser.add_argument("--target", default="")
+    parser.add_argument("--targets", default="")
+    parser.add_argument("--target-fbuild-cache", action="append", default=[])
     parser.add_argument("--fbuild-cache-dir", default="")
     parser.add_argument("--qmlcache-dir", default="")
     parser.add_argument("--autogen-cache-dir", default="")
@@ -972,10 +1102,14 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.mode == "receive":
+        targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+        target_caches = parse_target_cache_specs(args.target_fbuild_cache)
         state = SyncState(
             expected_shards=args.expected_shards,
             libs_done_file=args.libs_done_file,
             cache_done_file=args.cache_done_file,
+            stage_dir=args.stage_dir,
+            targets=targets,
         )
         server = start_sync_server(
             port=args.port,
@@ -984,10 +1118,13 @@ def main() -> int:
             qmlcache_dir=args.qmlcache_dir,
             state=state,
             autogen_cache_dir=args.autogen_cache_dir,
+            stage_dir=args.stage_dir,
+            target_fbuild_caches=target_caches,
         )
+        targets_label = f", targets={','.join(targets)}" if targets else ""
         print(
             f"Primary shard sync receiver listening on TCP {args.port} "
-            f"(expecting {args.expected_shards} secondary shards)",
+            f"(expecting {args.expected_shards} secondary shards{targets_label})",
             flush=True,
         )
         try:
@@ -1017,7 +1154,17 @@ def main() -> int:
             build_dir=args.build_dir,
             retry_sec=args.timeout,
             build_job_name=args.build_job_name,
+            target=args.target,
         )
+        return 0
+
+    if args.mode == "apply-libs":
+        moved = apply_staged_libs(
+            stage_dir=args.stage_dir,
+            target=args.target,
+            build_dir=args.build_dir,
+        )
+        print(f"Applied {moved} staged secondary libs [{args.target}] into {args.build_dir}", flush=True)
         return 0
 
     if args.mode == "snapshot-cache":
@@ -1040,6 +1187,7 @@ def main() -> int:
             retry_sec=args.timeout,
             autogen_cache_dir=args.autogen_cache_dir,
             build_job_name=args.build_job_name,
+            target=args.target,
         )
         return 0
 

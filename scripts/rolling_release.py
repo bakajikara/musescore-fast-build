@@ -42,14 +42,28 @@ def parse_manifest(body: str) -> dict[str, dict[str, str]]:
     return cleaned
 
 
+def default_release_title(tag: str) -> str:
+    """Return the default GitHub release title for a rolling or branch release tag."""
+    clean = (tag or "").strip()
+    if not clean or clean == "nightly":
+        return "MuseScore Studio Nightly (main)"
+    return f"MuseScore Studio ({clean})"
+
+
 def render_release_body(
     manifest: dict[str, dict[str, str]],
     source_repo: str = "musescore/MuseScore",
     source_ref: str = "main",
+    tag: str = "nightly",
 ) -> str:
     """Render a clean Markdown summary table plus embedded JSON manifest comment."""
+    clean_tag = (tag or "").strip() or "nightly"
+    if clean_tag == "nightly":
+        header = f"Automated daily builds of `{source_repo}@{source_ref}`."
+    else:
+        header = f"Builds of `{source_repo}@{source_ref}` (`{clean_tag}`)."
     lines = [
-        f"Automated daily builds of `{source_repo}@{source_ref}`.",
+        header,
         "",
         "| Target | Asset | Commit | Build | Updated (UTC) |",
         "| :--- | :--- | :--- | :--- | :--- |",
@@ -200,6 +214,7 @@ def update_release_manifest(
             manifest=merged,
             source_repo=source_repo,
             source_ref=source_ref,
+            tag=tag,
         )
 
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp:
@@ -271,6 +286,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
             print(f"::error::Release asset file not found: {path}", file=sys.stderr)
             return 1
 
+    release_title = args.title.strip() or default_release_title(args.tag)
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
     target_updates: dict[str, dict[str, str]] = {}
     for target, path in asset_pairs:
@@ -290,8 +306,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
         manifest=manifest,
         source_repo=args.source_repo,
         source_ref=args.source_ref,
+        tag=args.tag,
     )
-    ensure_release_exists(args.repo, args.tag, args.title, new_body)
+    ensure_release_exists(args.repo, args.tag, release_title, new_body)
 
     upload_files = [path for _, path in asset_pairs]
     upload_ok = False
@@ -318,7 +335,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
     ok, edit_err = update_release_manifest(
         repo=args.repo,
         tag=args.tag,
-        title=args.title,
+        title=release_title,
         source_repo=args.source_repo,
         source_ref=args.source_ref,
         updates=target_updates,
@@ -337,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", required=True, choices=["check", "publish"])
     parser.add_argument("--repo", required=True, help="Target GitHub repository (owner/repo)")
     parser.add_argument("--tag", default="nightly", help="Rolling release tag name")
-    parser.add_argument("--title", default="MuseScore Studio Nightly (main)", help="Release title")
+    parser.add_argument("--title", default="", help="Optional release title (defaults by tag)")
     parser.add_argument("--source-repo", default="musescore/MuseScore")
     parser.add_argument("--source-ref", default="main")
     parser.add_argument("--sha", required=True, help="Full or short commit SHA")

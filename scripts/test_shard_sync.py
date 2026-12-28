@@ -315,6 +315,110 @@ class TestShardSync(unittest.TestCase):
             failure = shard_sync.check_failed_secondary_jobs(["node (03/20)"])
         self.assertIsNone(failure)
 
+    def test_multi_target_pipelined_staging_and_apply_libs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = os.path.join(tmp, "stage")
+            primary_build = os.path.join(tmp, "primary-build")
+            sec_arm_build = os.path.join(tmp, "sec-arm-build")
+            sec_x64_build = os.path.join(tmp, "sec-x64-build")
+            primary_arm_cache = os.path.join(tmp, "p-fb-arm")
+            primary_x64_cache = os.path.join(tmp, "p-fb-x64")
+            sec_arm_cache = os.path.join(tmp, "s-fb-arm")
+            sec_x64_cache = os.path.join(tmp, "s-fb-x64")
+            primary_qml = os.path.join(tmp, "p-qml")
+            sec_qml = os.path.join(tmp, "s-qml")
+            for directory in (
+                primary_build,
+                sec_arm_build,
+                sec_x64_build,
+                primary_arm_cache,
+                primary_x64_cache,
+                sec_arm_cache,
+                sec_x64_cache,
+                primary_qml,
+                sec_qml,
+            ):
+                os.makedirs(directory, exist_ok=True)
+
+            arm_lib = os.path.join(sec_arm_build, "src", "libapp.a")
+            x64_lib = os.path.join(sec_x64_build, "src", "libapp.a")
+            os.makedirs(os.path.dirname(arm_lib), exist_ok=True)
+            os.makedirs(os.path.dirname(x64_lib), exist_ok=True)
+            with open(arm_lib, "wb") as fh:
+                fh.write(b"ARM64-LIB-DATA")
+            with open(x64_lib, "wb") as fh:
+                fh.write(b"X86_64-LIB-DATA")
+
+            arm_manifest = os.path.join(tmp, "arm-manifest.json")
+            x64_manifest = os.path.join(tmp, "x64-manifest.json")
+            with open(arm_manifest, "w", encoding="utf-8") as fh:
+                json.dump({"shard_index": 2, "shard_count": 2, "libraries": [arm_lib]}, fh)
+            with open(x64_manifest, "w", encoding="utf-8") as fh:
+                json.dump({"shard_index": 2, "shard_count": 2, "libraries": [x64_lib]}, fh)
+
+            arm_snap = os.path.join(tmp, "arm-snap.json")
+            x64_snap = os.path.join(tmp, "x64-snap.json")
+            shard_sync.snapshot_cache(sec_arm_cache, sec_qml, arm_snap)
+            shard_sync.snapshot_cache(sec_x64_cache, sec_qml, x64_snap)
+            with open(os.path.join(sec_arm_cache, "arm.obj"), "wb") as fh:
+                fh.write(b"arm-cache")
+            with open(os.path.join(sec_x64_cache, "x64.obj"), "wb") as fh:
+                fh.write(b"x64-cache")
+
+            state = shard_sync.SyncState(
+                expected_shards=1,
+                stage_dir=stage_dir,
+                targets=["macos_arm64", "macos_x86_64"],
+            )
+            server = shard_sync.start_sync_server(
+                port=0,
+                build_dir="",
+                fbuild_cache_dir="",
+                qmlcache_dir=primary_qml,
+                state=state,
+                stage_dir=stage_dir,
+                target_fbuild_caches={
+                    "macos_arm64": primary_arm_cache,
+                    "macos_x86_64": primary_x64_cache,
+                },
+            )
+            port = int(server.server_address[1])
+            try:
+                # Secondary uploads BOTH targets before Primary finishes target 1 (pipelining).
+                shard_sync.send_libs("127.0.0.1", port, 2, arm_manifest, sec_arm_build, target="macos_arm64")
+                shard_sync.send_cache_delta("127.0.0.1", port, 2, arm_snap, sec_arm_cache, sec_qml, target="macos_arm64")
+                shard_sync.send_libs("127.0.0.1", port, 2, x64_manifest, sec_x64_build, target="macos_x86_64")
+                shard_sync.send_cache_delta("127.0.0.1", port, 2, x64_snap, sec_x64_cache, sec_qml, target="macos_x86_64")
+
+                self.assertTrue(
+                    shard_sync.wait_for_marker(os.path.join(stage_dir, "macos_arm64", "libs.done"), timeout_sec=5.0)
+                )
+                self.assertTrue(
+                    shard_sync.wait_for_marker(os.path.join(stage_dir, "macos_x86_64", "libs.done"), timeout_sec=5.0)
+                )
+
+                # Primary applies target 1 libs without colliding with staged target 2 libs.
+                moved_arm = shard_sync.apply_staged_libs(stage_dir, "macos_arm64", primary_build)
+                self.assertEqual(moved_arm, 1)
+                with open(os.path.join(primary_build, "src", "libapp.a"), "rb") as fh:
+                    self.assertEqual(fh.read(), b"ARM64-LIB-DATA")
+
+                # Primary then clears/rebuilds for target 2 and applies target 2 libs cleanly.
+                os.remove(os.path.join(primary_build, "src", "libapp.a"))
+                moved_x64 = shard_sync.apply_staged_libs(stage_dir, "macos_x86_64", primary_build)
+                self.assertEqual(moved_x64, 1)
+                with open(os.path.join(primary_build, "src", "libapp.a"), "rb") as fh:
+                    self.assertEqual(fh.read(), b"X86_64-LIB-DATA")
+
+                # Per-target FASTBuild caches were routed to their distinct directories.
+                self.assertTrue(os.path.isfile(os.path.join(primary_arm_cache, "arm.obj")))
+                self.assertFalse(os.path.exists(os.path.join(primary_arm_cache, "x64.obj")))
+                self.assertTrue(os.path.isfile(os.path.join(primary_x64_cache, "x64.obj")))
+                self.assertFalse(os.path.exists(os.path.join(primary_x64_cache, "arm.obj")))
+            finally:
+                shard_sync.send_shutdown(port)
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
