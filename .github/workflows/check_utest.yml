@@ -1,5 +1,5 @@
 name: "Check: Unit Tests"
-run-name: "${{ format('UTest: {0}@{1} ({2}{3}n/K{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', inputs.test_regex && format('{0}, ', inputs.test_regex) || '', inputs.nodes || '20', inputs.coordinators || '8') }}"
+run-name: "${{ format('UTest: {0}@{1} ({2}{3}n/K{4})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', inputs.test_regex && format('{0}, ', inputs.test_regex) || '', inputs.nodes || 20, inputs.coordinators || 8) }}"
 
 on:
   workflow_dispatch:
@@ -20,32 +20,14 @@ on:
         default: ""
         required: false
       nodes:
-        description: "Total Linux runners"
-        type: choice
-        default: "20"
-        options:
-          - "20"
-          - "16"
-          - "12"
-          - "10"
-          - "8"
-          - "6"
-          - "4"
-          - "2"
-          - "1"
+        description: "Total Linux runners (1-20)"
+        type: number
+        default: 20
         required: false
       coordinators:
-        description: "Number of sharded FASTBuild & test coordinators (K)"
-        type: choice
-        default: "8"
-        options:
-          - "8"
-          - "6"
-          - "5"
-          - "4"
-          - "3"
-          - "2"
-          - "1"
+        description: "Number of sharded FASTBuild & test coordinators (K, 1-nodes)"
+        type: number
+        default: 8
         required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
@@ -59,6 +41,11 @@ on:
         required: false
       clean_cache:
         description: "Skip restoring FASTBuild, qmlcachegen, and autogen caches"
+        type: boolean
+        default: false
+        required: false
+      skip_fbuild_cache:
+        description: "Skip restoring FASTBuild C++ object cache only (keep qmlcachegen and autogen caches)"
         type: boolean
         default: false
         required: false
@@ -85,4 +72,5 @@ jobs:
       base_ref: ${{ inputs.base_ref }}
       qt_version: ${{ inputs.qt_version }}
       clean_cache: ${{ inputs.clean_cache }}
+      skip_fbuild_cache: ${{ inputs.skip_fbuild_cache }}
       upload_build_artifacts: false

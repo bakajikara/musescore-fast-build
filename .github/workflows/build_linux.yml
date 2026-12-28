@@ -1,5 +1,5 @@
 name: "Build: Linux"
-run-name: "${{ format('Linux: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.linux_x64 && inputs.vtest && inputs.utest && 'x64+vtest+utest') || (inputs.linux_x64 && inputs.vtest && 'x64+vtest') || (inputs.linux_x64 && inputs.utest && 'x64+utest') || (inputs.vtest && inputs.utest && 'vtest+utest') || (inputs.vtest && 'vtest') || (inputs.utest && 'utest') || 'x64', inputs.nodes || '20', inputs.coordinators || '8', (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+run-name: "${{ format('Linux: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.linux_x64 && inputs.vtest && inputs.utest && 'x64+vtest+utest') || (inputs.linux_x64 && inputs.vtest && 'x64+vtest') || (inputs.linux_x64 && inputs.utest && 'x64+utest') || (inputs.vtest && inputs.utest && 'vtest+utest') || (inputs.vtest && 'vtest') || (inputs.utest && 'utest') || 'x64', inputs.nodes || 20, inputs.coordinators || 8, (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
   workflow_dispatch:
@@ -30,32 +30,14 @@ on:
         default: false
         required: false
       nodes:
-        description: "Total Linux runners (falls back to 1 without Tailscale secrets)"
-        type: choice
-        default: "20"
-        options:
-          - "20"
-          - "16"
-          - "12"
-          - "10"
-          - "8"
-          - "6"
-          - "4"
-          - "2"
-          - "1"
+        description: "Total Linux runners (1-20; falls back to 1 without Tailscale secrets)"
+        type: number
+        default: 20
         required: false
       coordinators:
-        description: "Number of sharded FASTBuild coordinators (K)"
-        type: choice
-        default: "8"
-        options:
-          - "8"
-          - "6"
-          - "5"
-          - "4"
-          - "3"
-          - "2"
-          - "1"
+        description: "Number of sharded FASTBuild coordinators (K, 1-nodes)"
+        type: number
+        default: 8
         required: false
       base_ref:
         description: "Fallback cache base branch (blank = auto from Qt version)"
@@ -76,6 +58,11 @@ on:
         description: "Skip restoring FASTBuild C++ object cache only (keep qmlcachegen and autogen caches)"
         type: boolean
         default: false
+        required: false
+      release_tag:
+        description: "Publish built AppImages to this pre-release tag (blank = upload Actions artifacts)"
+        type: string
+        default: ""
         required: false
   workflow_call:
     inputs:
@@ -105,14 +92,14 @@ on:
         default: false
         required: false
       nodes:
-        description: "Total Linux runners"
-        type: string
-        default: "20"
+        description: "Total Linux runners (1-20)"
+        type: number
+        default: 20
         required: false
       coordinators:
-        description: "Number of sharded FASTBuild coordinators (K)"
-        type: string
-        default: "8"
+        description: "Number of sharded FASTBuild coordinators (K, 1-nodes)"
+        type: number
+        default: 8
         required: false
       base_ref:
         description: "Fallback cache base branch"
@@ -145,9 +132,9 @@ on:
         default: false
         required: false
       release_tag:
-        description: "Rolling pre-release tag name"
+        description: "Pre-release tag name (non-empty enables publishing; defaults to nightly when publish_release is true)"
         type: string
-        default: "nightly"
+        default: ""
         required: false
       run_utest:
         description: "Run distributed unit tests across coordinators after building utest"
@@ -223,10 +210,11 @@ env:
 
 jobs:
   prepare:
+    name: Resolve build metadata
     runs-on: ubuntu-24.04
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
-      is_warmup: ${{ steps.resolve.outputs.is_warmup }}
+      skip_if_unchanged: ${{ steps.resolve.outputs.skip_if_unchanged }}
       is_base_branch: ${{ steps.resolve.outputs.is_base_branch }}
       publish_release: ${{ steps.resolve.outputs.publish_release }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
@@ -235,8 +223,6 @@ jobs:
       build_utest: ${{ steps.resolve.outputs.build_utest }}
       needs_rel_cache: ${{ steps.resolve.outputs.needs_rel_cache }}
       needs_dbg_cache: ${{ steps.resolve.outputs.needs_dbg_cache }}
-      primary_target: ${{ steps.resolve.outputs.primary_target }}
-      extra_targets_csv: ${{ steps.resolve.outputs.extra_targets_csv }}
       targets_csv: ${{ steps.resolve.outputs.targets_csv }}
       run_utest: ${{ steps.resolve.outputs.run_utest }}
       run_vtest: ${{ steps.resolve.outputs.run_vtest }}
@@ -272,6 +258,8 @@ jobs:
           INPUT_COORDINATORS: ${{ inputs.coordinators }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           INPUT_QT_VERSION: ${{ inputs.qt_version }}
+          INPUT_CLEAN_CACHE: ${{ inputs.clean_cache }}
+          INPUT_SKIP_FBUILD_CACHE: ${{ inputs.skip_fbuild_cache }}
           INPUT_SKIP_IF_UNCHANGED: ${{ inputs.skip_if_unchanged }}
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
@@ -329,9 +317,6 @@ jobs:
           if [ "$BUILD_VTEST" = "true" ]; then
             TARGETS_LIST+=("vtest")
           fi
-          PRIMARY_TARGET="${TARGETS_LIST[0]}"
-          EXTRA_TARGETS=("${TARGETS_LIST[@]:1}")
-          EXTRA_TARGETS_CSV=$(IFS=,; echo "${EXTRA_TARGETS[*]}")
           TARGETS_CSV=$(IFS=,; echo "${TARGETS_LIST[*]}")
 
           NEEDS_REL_CACHE="$BUILD_X64"
@@ -340,19 +325,23 @@ jobs:
             NEEDS_DBG_CACHE="true"
           fi
 
-          IS_WARMUP="false"
+          SKIP_IF_UNCHANGED="false"
           if [ "$INPUT_SKIP_IF_UNCHANGED" = "true" ]; then
-            IS_WARMUP="true"
+            SKIP_IF_UNCHANGED="true"
           fi
           PUBLISH_RELEASE="false"
+          RELEASE_TAG=""
           if [ "$INPUT_PUBLISH_RELEASE" = "true" ]; then
             PUBLISH_RELEASE="true"
+            RELEASE_TAG="${INPUT_RELEASE_TAG:-nightly}"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            PUBLISH_RELEASE="true"
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
           fi
           UPLOAD_BUILD_ARTIFACTS="true"
           if [ "$INPUT_UPLOAD_BUILD_ARTIFACTS" = "false" ]; then
             UPLOAD_BUILD_ARTIFACTS="false"
           fi
-          RELEASE_TAG="${INPUT_RELEASE_TAG:-nightly}"
 
           if [ -n "$INPUT_REPO" ]; then
             TARGET_REPO="$INPUT_REPO"
@@ -360,8 +349,19 @@ jobs:
             TARGET_REPO="${GITHUB_REPOSITORY_OWNER}/MuseScore"
           fi
           TARGET_REF="${INPUT_REF:-main}"
-          REQUESTED_NODES="${INPUT_NODES:-20}"
-          REQUESTED_COORDS="${INPUT_COORDINATORS:-8}"
+
+          RAW_NODES="${INPUT_NODES:-20}"
+          REQUESTED_NODES="${RAW_NODES%%.*}"
+          if ! [[ "$REQUESTED_NODES" =~ ^[0-9]+$ ]] || [ "$REQUESTED_NODES" -lt 1 ]; then
+            REQUESTED_NODES="1"
+          elif [ "$REQUESTED_NODES" -gt 20 ]; then
+            REQUESTED_NODES="20"
+          fi
+          RAW_COORDS="${INPUT_COORDINATORS:-8}"
+          REQUESTED_COORDS="${RAW_COORDS%%.*}"
+          if ! [[ "$REQUESTED_COORDS" =~ ^[0-9]+$ ]] || [ "$REQUESTED_COORDS" -lt 1 ]; then
+            REQUESTED_COORDS="1"
+          fi
 
           RAW_BUILD_NUM="$(date -u +%y%m%d%H%M)"
           BUILD_NUMBER="${RAW_BUILD_NUM:0:9}"
@@ -504,12 +504,12 @@ jobs:
           fi
 
           IS_BASE_BRANCH="false"
-          if [ "$IS_WARMUP" = "true" ] || [ "$BRANCH_SLUG" = "$BASE_REF" ]; then
+          if [ "$SKIP_IF_UNCHANGED" = "true" ] || [ "$BRANCH_SLUG" = "$BASE_REF" ]; then
             IS_BASE_BRANCH="true"
           fi
 
           SHOULD_BUILD="true"
-          if [ "$IS_WARMUP" = "true" ]; then
+          if [ "$SKIP_IF_UNCHANGED" = "true" ] && [ "${INPUT_CLEAN_CACHE:-false}" != "true" ] && [ "${INPUT_SKIP_FBUILD_CACHE:-false}" != "true" ]; then
             ALL_CACHES_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" --paginate)
             NOW_EPOCH=$(date -u +%s)
             CACHE_FRESH="true"
@@ -537,12 +537,12 @@ jobs:
             }
 
             if [ "$NEEDS_REL_CACHE" = "true" ]; then
-              if ! check_cache_prefix "fbuild-linux-qt${QT_VERSION}-rel-${BASE_REF}-"; then
+              if ! check_cache_prefix "fbuild-linux-qt${QT_VERSION}-x64-rel-${BASE_REF}-"; then
                 CACHE_FRESH="false"
               fi
             fi
             if [ "$NEEDS_DBG_CACHE" = "true" ]; then
-              if ! check_cache_prefix "fbuild-linux-qt${QT_VERSION}-dbg-${BASE_REF}-"; then
+              if ! check_cache_prefix "fbuild-linux-qt${QT_VERSION}-x64-dbg-${BASE_REF}-"; then
                 CACHE_FRESH="false"
               fi
             fi
@@ -607,7 +607,7 @@ jobs:
 
           {
             echo "should_build=${SHOULD_BUILD}"
-            echo "is_warmup=${IS_WARMUP}"
+            echo "skip_if_unchanged=${SKIP_IF_UNCHANGED}"
             echo "is_base_branch=${IS_BASE_BRANCH}"
             echo "publish_release=${PUBLISH_RELEASE}"
             echo "release_tag=${RELEASE_TAG}"
@@ -616,8 +616,6 @@ jobs:
             echo "build_utest=${BUILD_UTEST}"
             echo "needs_rel_cache=${NEEDS_REL_CACHE}"
             echo "needs_dbg_cache=${NEEDS_DBG_CACHE}"
-            echo "primary_target=${PRIMARY_TARGET}"
-            echo "extra_targets_csv=${EXTRA_TARGETS_CSV}"
             echo "targets_csv=${TARGETS_CSV}"
             echo "run_utest=${RUN_UTEST}"
             echo "run_vtest=${RUN_VTEST}"
@@ -850,10 +848,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_CACHE_REL_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
-            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-
+            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
+            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-
 
       - name: Restore FASTBuild Release branch delta cache
         id: restore-fbuild-rel-delta
@@ -861,9 +859,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_DELTA_REL_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-delta-${{ needs.prepare.outputs.branch_slug }}-
+            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-
 
       - name: Restore FASTBuild Debug cache (utest/vtest)
         id: restore-fbuild-dbg
@@ -871,10 +869,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_CACHE_DBG_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
-            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-
+            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
+            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-
 
       - name: Restore FASTBuild Debug branch delta cache
         id: restore-fbuild-dbg-delta
@@ -882,9 +880,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_DELTA_DBG_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-delta-${{ needs.prepare.outputs.branch_slug }}-
+            fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-delta-${{ needs.prepare.outputs.branch_slug }}-
 
       - name: Restore meta cache (qmlcache, autogen, tools)
         id: restore-meta
@@ -932,7 +930,7 @@ jobs:
           BUILD_VTEST: ${{ needs.prepare.outputs.build_vtest }}
           BUILD_UTEST: ${{ needs.prepare.outputs.build_utest }}
           RUN_VTEST: ${{ needs.prepare.outputs.run_vtest }}
-          PRIMARY_TARGET: ${{ needs.prepare.outputs.primary_target }}
+          TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           BRANCH_SLUG: ${{ needs.prepare.outputs.branch_slug }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
@@ -1121,18 +1119,19 @@ jobs:
             SUB_IDX=$((SUB_IDX + 1))
           done < <(printf '%s' "${SUBMODULES_JSON:-[]}" | jq -r '.[] | "\(.path)\t\(.repo)\t\(.sha)"')
 
-          # 1b) Speculatively extract cached CMake skeleton.tar for primary target.
+          # Speculatively extract cached CMake skeleton.tar for the first target.
           PID_SKEL=""
-          PRIMARY_BUILD_DIR="build.release"
-          if [ "$PRIMARY_TARGET" = "utest" ] || [ "$PRIMARY_TARGET" = "vtest" ]; then
-            PRIMARY_BUILD_DIR="build.debug"
+          FIRST_TARGET="${TARGETS_CSV%%,*}"
+          FIRST_BUILD_DIR="build.release"
+          if [ "$FIRST_TARGET" = "utest" ] || [ "$FIRST_TARGET" = "vtest" ]; then
+            FIRST_BUILD_DIR="build.debug"
           fi
-          PRIMARY_SKEL_TAR="${CMAKE_SKELETON_DIR}/${PRIMARY_TARGET}/skeleton.tar"
-          if [ -f "$PRIMARY_SKEL_TAR" ]; then
+          FIRST_SKEL_TAR="${CMAKE_SKELETON_DIR}/${FIRST_TARGET}/skeleton.tar"
+          if [ -f "$FIRST_SKEL_TAR" ]; then
             (
-              rm -rf "$PRIMARY_BUILD_DIR"
-              mkdir -p "$PRIMARY_BUILD_DIR"
-              tar -xf "$PRIMARY_SKEL_TAR" -C "$PRIMARY_BUILD_DIR"
+              rm -rf "$FIRST_BUILD_DIR"
+              mkdir -p "$FIRST_BUILD_DIR"
+              tar -xf "$FIRST_SKEL_TAR" -C "$FIRST_BUILD_DIR"
             ) &
             PID_SKEL=$!
           fi
@@ -1500,7 +1499,7 @@ jobs:
             TOOLS_UPDATED="true"
           fi
           SKELETON_PRE_EXTRACTED="false"
-          if [ -n "$PID_SKEL" ] && [ -f "${PRIMARY_BUILD_DIR}/fbuild.bff" ]; then
+          if [ -n "$PID_SKEL" ] && [ -f "${FIRST_BUILD_DIR}/fbuild.bff" ]; then
             SKELETON_PRE_EXTRACTED="true"
           fi
           SF_VERSION_BEFORE=""
@@ -1552,8 +1551,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
-          PRIMARY_TARGET: ${{ needs.prepare.outputs.primary_target }}
-          EXTRA_TARGETS_CSV: ${{ needs.prepare.outputs.extra_targets_csv }}
+          TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           RUN_UTEST: ${{ needs.prepare.outputs.run_utest }}
           SHARD_INDEX: ${{ steps.elect.outputs.shard_index }}
           SHARD_COUNT: ${{ steps.elect.outputs.shard_count }}
@@ -1574,7 +1572,7 @@ jobs:
           MOLD_VER=$(mold --version | awk 'NR==1{print $2}')
 
           echo "CMake: ${CMAKE_VER} | GCC: ${GCC_VER} | Linker: mold ${MOLD_VER}"
-          echo "Targets: primary=${PRIMARY_TARGET}, extra=${EXTRA_TARGETS_CSV:-none}"
+          echo "Targets: ${TARGETS_CSV}"
           echo "Shard: ${SHARD_INDEX}/${SHARD_COUNT} (primary=${IS_PRIMARY}, weights=${SHARD_WEIGHTS})"
           echo "FASTBUILD_WORKERS: ${FASTBUILD_WORKERS:-<local>}"
 
@@ -1647,6 +1645,7 @@ jobs:
                 --key "$rt_key"; then
               mkdir -p out build.artifacts
               "$HOME/build_tools/appimagetool/appimagetool" --no-appstream "$install_dir" "$out_appimage"
+              rm -rf "$install_dir"
               return 0
             fi
 
@@ -1661,10 +1660,12 @@ jobs:
               local built_app
               built_app=$(ls -1t build.artifacts/MuseScore-Studio-*.AppImage | grep -v 'vtest' | head -n 1)
               cp -f "$built_app" "$out_appimage"
+              rm -f "$built_app"
             elif [ "$target" = "vtest" ]; then
               bash ./buildscripts/ci/linux/tools/make_appimage.sh "$install_dir" "MuseScore-Studio-vtest.AppImage"
               mv "$(dirname "$install_dir")/MuseScore-Studio-vtest.AppImage" "build.artifacts/MuseScore-Studio-vtest.AppImage"
               cp -f "build.artifacts/MuseScore-Studio-vtest.AppImage" "$out_appimage"
+              rm -f "build.artifacts/MuseScore-Studio-vtest.AppImage"
             fi
 
             python3 "${RUNNER_TEMP}/appdir_runtime_cache.py" \
@@ -1674,6 +1675,7 @@ jobs:
               --cache-dir "$rt_cache_dir" \
               --key "$rt_key"
             echo "true" > "${RUNNER_TEMP}/appdir-runtime-updated.flag"
+            rm -rf "$install_dir"
           }
 
           configure_target() {
@@ -1758,9 +1760,28 @@ jobs:
             fi
           }
 
+          run_fbuild() {
+            local stats_file="$1"
+            local bff_file="$2"
+            local target_name="$3"
+            local dist_args=()
+            if [ -n "${FASTBUILD_WORKERS:-}" ]; then
+              dist_args=(-dist -distverbose -nolocalrace)
+            fi
+            "${RUNNER_TEMP}/fbuild-progress" \
+              -stats "$stats_file" \
+              -strip-prefix "$(pwd)" \
+              -- fbuild -config "$bff_file" -cache ${dist_args[@]+"${dist_args[@]}"} -summary "$target_name"
+          }
+
+          IFS=',' read -r -a TARGET_LIST <<< "$TARGETS_CSV"
+          EXPECTED_SECONDARIES=$((SHARD_COUNT - 1))
           SYNC_STARTED="false"
           PRIMARY_WORKER_PID=""
           SYNC_LOG="${RUNNER_TEMP}/shard-sync.log"
+          STAGE_DIR="${RUNNER_TEMP}/shard-stage"
+          rm -rf "$STAGE_DIR" "$SYNC_LOG" "${RUNNER_TEMP}/lrelease-save.log"
+
           cleanup_primary_sync() {
             local rc=$?
             if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
@@ -1782,231 +1803,211 @@ jobs:
             trap cleanup_primary_sync EXIT
           fi
 
-          # ---- Target 1 (PRIMARY_TARGET, K-sharded across all K coordinators) ----
-          PRIMARY_BDIR="$(target_build_dir "$PRIMARY_TARGET")"
-          PRIMARY_FBCACHE="$(target_fbuild_cache "$PRIMARY_TARGET")"
-          configure_target "$PRIMARY_TARGET" "$PRIMARY_BDIR" "$PRIMARY_FBCACHE" "$SKELETON_PRE_EXTRACTED"
-
-          cd "${REPO_ROOT}/${PRIMARY_BDIR}"
-          if [ "$IS_PRIMARY" = "true" ] && [ "$PRIMARY_TARGET" = "utest" ] && [[ ",${EXTRA_TARGETS_CSV}," == *",vtest,"* ]]; then
-            cp -f fbuild.bff fbuild.raw.bff
-          fi
-
-          LRELEASE_ARGS=()
-          if [ "$IS_PRIMARY" = "true" ]; then
-            LRELEASE_ARGS=(
-              -lrelease-cache-dir "$LRELEASE_CACHE_DIR"
-              -lrelease-version "$LRELEASE_VERSION"
-              -lrelease-pending-out "${RUNNER_TEMP}/lrelease-pending.json"
-            )
-          fi
-
-          "${RUNNER_TEMP}/fbuild-unity-order" \
-            -compiler-extra-files "${RUNNER_TEMP}/gcc-extra-files.txt" \
-            -worker-connection-limit 32 \
-            -decouple-compile-libs \
-            -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache" \
-            "${LRELEASE_ARGS[@]}" \
-            -shard-count "$SHARD_COUNT" \
-            -shard-index "$SHARD_INDEX" \
-            -shard-weights "$SHARD_WEIGHTS" \
-            -shard-manifest-out "${RUNNER_TEMP}/shard-manifest.json" \
-            -phase3-bff fbuild-link.bff \
-            -stats-out "${RUNNER_TEMP}/fbuild-stats.json" \
-            fbuild.bff
-
-          run_fbuild() {
-            local stats_file="$1"
-            local bff_file="$2"
-            local target_name="$3"
-            local dist_args=()
-            if [ -n "${FASTBUILD_WORKERS:-}" ]; then
-              dist_args=(-dist -distverbose -nolocalrace)
-            fi
-            "${RUNNER_TEMP}/fbuild-progress" \
-              -stats "$stats_file" \
-              -strip-prefix "$(pwd)" \
-              -- fbuild -config "$bff_file" -cache "${dist_args[@]}" -summary "$target_name"
-          }
-
-          if [ "$SHARD_COUNT" -eq 1 ]; then
-            if [ "$DIST_ENABLED" = "true" ]; then
-              (cd "$REPO_ROOT" && python3 "${RUNNER_TEMP}/shard_sync.py" \
-                --mode receive \
-                --port "$CONTROL_PORT" \
-                --expected-shards 0 \
-                --build-dir "${REPO_ROOT}/${PRIMARY_BDIR}" \
-                --fbuild-cache-dir "$PRIMARY_FBCACHE" \
-                --qmlcache-dir "$QMLCACHE_DIR" \
-                --autogen-cache-dir "$AUTOGEN_CACHE_DIR" > "$SYNC_LOG" 2>&1) &
-              python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait-ready --port "$CONTROL_PORT" --timeout 15 || { cat "$SYNC_LOG"; exit 1; }
-              SYNC_STARTED="true"
-            fi
-            run_fbuild "${RUNNER_TEMP}/fbuild-stats.json" fbuild.bff all
-            python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
-              --mode save-lrelease \
-              --pending-json "${RUNNER_TEMP}/lrelease-pending.json" \
-              --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
-            cd "$REPO_ROOT"
-            if [ "$PRIMARY_TARGET" = "linux_x64" ] || [ "$PRIMARY_TARGET" = "vtest" ]; then
-              package_appimage_target "$PRIMARY_TARGET" "$PRIMARY_BDIR"
-            fi
-          elif [ "$IS_PRIMARY" = "true" ]; then
-            EXPECTED_SECONDARIES=$((SHARD_COUNT - 1))
-            LIBS_DONE="${RUNNER_TEMP}/shard-libs.done"
-            CACHE_DONE="${RUNNER_TEMP}/shard-cache.done"
-            rm -f "$LIBS_DONE" "$CACHE_DONE"
-
+          if [ "$IS_PRIMARY" = "true" ] && [ "$DIST_ENABLED" = "true" ]; then
             (cd "$REPO_ROOT" && python3 "${RUNNER_TEMP}/shard_sync.py" \
               --mode receive \
               --port "$CONTROL_PORT" \
               --expected-shards "$EXPECTED_SECONDARIES" \
-              --build-dir "${REPO_ROOT}/${PRIMARY_BDIR}" \
-              --fbuild-cache-dir "$PRIMARY_FBCACHE" \
+              --stage-dir "$STAGE_DIR" \
+              --targets "$TARGETS_CSV" \
+              --target-fbuild-cache "linux_x64=${FBUILD_CACHE_REL_DIR}" \
+              --target-fbuild-cache "utest=${FBUILD_CACHE_DBG_DIR}" \
+              --target-fbuild-cache "vtest=${FBUILD_CACHE_DBG_DIR}" \
               --qmlcache-dir "$QMLCACHE_DIR" \
-              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
-              --libs-done-file "$LIBS_DONE" \
-              --cache-done-file "$CACHE_DONE" > "$SYNC_LOG" 2>&1) &
+              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" > "$SYNC_LOG" 2>&1) &
             python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait-ready --port "$CONTROL_PORT" --timeout 15 || { cat "$SYNC_LOG"; exit 1; }
             SYNC_STARTED="true"
+          fi
 
-            echo "=== Primary Phase 1 (${PRIMARY_TARGET}): Building shard_1 ==="
-            run_fbuild "${RUNNER_TEMP}/fbuild-stats.json" fbuild.bff shard_1
+          # Run every selected target through the same K-sharded FASTBuild pipeline.
+          TARGET_IDX=0
+          PREV_DBG_TARGET=""
+          for target in "${TARGET_LIST[@]}"; do
+            if [ -z "$target" ]; then
+              continue
+            fi
+            TARGET_IDX=$((TARGET_IDX + 1))
+            cur_bdir="$(target_build_dir "$target")"
+            cur_fb_cache="$(target_fbuild_cache "$target")"
+            cur_pre_extracted="false"
+            if [ "$TARGET_IDX" -eq 1 ]; then
+              cur_pre_extracted="$SKELETON_PRE_EXTRACTED"
+            fi
 
-            echo "=== Primary Phase 2 (${PRIMARY_TARGET}): Waiting for ${EXPECTED_SECONDARIES} secondary shard .a uploads ==="
-            if [ ! -f "$LIBS_DONE" ]; then
-              PRIMARY_WORKER_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuildworker" -type f -print -quit 2>/dev/null || true)
-              if [ -n "$PRIMARY_WORKER_EXE" ]; then
-                chmod +x "$PRIMARY_WORKER_EXE"
-                echo "Primary Phase 1 finished early; morphing into fbuildworker during Phase 2 wait to help remaining coordinators..."
-                "$PRIMARY_WORKER_EXE" -cpus=100% -mode=dedicated > "${RUNNER_TEMP}/primary-fbuildworker.log" 2>&1 &
-                PRIMARY_WORKER_PID=$!
+            cd "$REPO_ROOT"
+            reuse_args=()
+            if [ "$target" = "vtest" ] && [ "$PREV_DBG_TARGET" = "utest" ] && [ "$RUN_UTEST" != "true" ] && [ -d "${REPO_ROOT}/build.debug" ]; then
+              rm -rf "${REPO_ROOT}/build.debug.prev"
+              mv "${REPO_ROOT}/build.debug" "${REPO_ROOT}/build.debug.prev"
+              # Drop utest binaries before vtest to keep runner disk headroom comfortable.
+              find "${REPO_ROOT}/build.debug.prev" -type f -name '*_tests' -delete || true
+              reuse_args=(-reuse-libs-from "${REPO_ROOT}/build.debug.prev" -reuse-repo-root "$REPO_ROOT")
+            fi
+
+            cache_snap="${RUNNER_TEMP}/cache-snap-${target}.json"
+            if [ "$SHARD_COUNT" -gt 1 ] && [ "$IS_PRIMARY" != "true" ]; then
+              python3 "${RUNNER_TEMP}/shard_sync.py" \
+                --mode snapshot-cache \
+                --fbuild-cache-dir "$cur_fb_cache" \
+                --qmlcache-dir "$QMLCACHE_DIR" \
+                --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
+                --snapshot "$cache_snap"
+            fi
+
+            configure_target "$target" "$cur_bdir" "$cur_fb_cache" "$cur_pre_extracted"
+            cd "${REPO_ROOT}/${cur_bdir}"
+
+            if [ "$target" = "utest" ] && [[ ",${TARGETS_CSV}," == *",vtest,"* ]]; then
+              cp -f fbuild.bff fbuild.raw.bff
+            fi
+            if [ "$target" = "utest" ]; then
+              PREV_DBG_TARGET="utest"
+            fi
+
+            shard_manifest="${RUNNER_TEMP}/shard-manifest-${target}.json"
+            stats_json="${RUNNER_TEMP}/fbuild-stats-${target}.json"
+            lrelease_pending="${RUNNER_TEMP}/lrelease-pending-${target}.json"
+            lrelease_args=()
+            if [ "$IS_PRIMARY" = "true" ]; then
+              lrelease_args=(
+                -lrelease-cache-dir "$LRELEASE_CACHE_DIR"
+                -lrelease-version "$LRELEASE_VERSION"
+                -lrelease-pending-out "$lrelease_pending"
+              )
+            fi
+
+            "${RUNNER_TEMP}/fbuild-unity-order" \
+              -compiler-extra-files "${RUNNER_TEMP}/gcc-extra-files.txt" \
+              -worker-connection-limit 32 \
+              -decouple-compile-libs \
+              -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache" \
+              ${lrelease_args[@]+"${lrelease_args[@]}"} \
+              ${reuse_args[@]+"${reuse_args[@]}"} \
+              -shard-count "$SHARD_COUNT" \
+              -shard-index "$SHARD_INDEX" \
+              -shard-weights "$SHARD_WEIGHTS" \
+              -shard-manifest-out "$shard_manifest" \
+              -phase3-bff fbuild-link.bff \
+              -stats-out "$stats_json" \
+              fbuild.bff
+
+            if [ "$SHARD_COUNT" -gt 1 ] && [ "$IS_PRIMARY" != "true" ]; then
+              echo "=== Secondary Shard ${SHARD_INDEX}/${SHARD_COUNT} (${target}): Building shard_${SHARD_INDEX} ==="
+              run_fbuild "$stats_json" fbuild.bff "shard_${SHARD_INDEX}"
+
+              echo "=== Secondary Shard ${SHARD_INDEX} (${target}): Uploading .a files to Primary (${PRIMARY_IP}:${CONTROL_PORT}, job '${PRIMARY_JOB_NAME}') ==="
+              python3 "${RUNNER_TEMP}/shard_sync.py" \
+                --mode send-libs \
+                --primary-ip "$PRIMARY_IP" \
+                --port "$CONTROL_PORT" \
+                --shard "$SHARD_INDEX" \
+                --target "$target" \
+                --manifest "$shard_manifest" \
+                --build-dir "$(pwd)" \
+                --build-job-name "$PRIMARY_JOB_NAME" \
+                --timeout 180
+
+              echo "=== Secondary Shard ${SHARD_INDEX} (${target}): Uploading new cache entries to Primary (${PRIMARY_IP}:${CONTROL_PORT}, job '${PRIMARY_JOB_NAME}') ==="
+              python3 "${RUNNER_TEMP}/shard_sync.py" \
+                --mode send-cache \
+                --primary-ip "$PRIMARY_IP" \
+                --port "$CONTROL_PORT" \
+                --shard "$SHARD_INDEX" \
+                --target "$target" \
+                --snapshot "$cache_snap" \
+                --fbuild-cache-dir "$cur_fb_cache" \
+                --qmlcache-dir "$QMLCACHE_DIR" \
+                --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
+                --build-job-name "$PRIMARY_JOB_NAME" \
+                --timeout 90 || echo "Warning: cache delta upload skipped (${target})"
+
+              cd "$REPO_ROOT"
+              if [ "$target" = "linux_x64" ] && [ "$TARGET_IDX" -lt "${#TARGET_LIST[@]}" ]; then
+                rm -rf "${REPO_ROOT}/build.release"
               fi
-            fi
-            PHASE2_RC=0
-            python3 "${RUNNER_TEMP}/shard_sync.py" \
-              --mode wait \
-              --done-file "$LIBS_DONE" \
-              --secondary-jobs "$SECONDARY_JOB_NAMES" \
-              --timeout 900 || PHASE2_RC=$?
-            if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
-              kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
-              wait "$PRIMARY_WORKER_PID" 2>/dev/null || true
-              PRIMARY_WORKER_PID=""
-            fi
-            if [ "$PHASE2_RC" -ne 0 ]; then
-              exit "$PHASE2_RC"
+              if [ "$target" = "vtest" ]; then
+                rm -rf "${REPO_ROOT}/build.debug.prev"
+              fi
+              continue
             fi
 
-            echo "=== Primary Phase 3 (${PRIMARY_TARGET}): Final link with mold ==="
-            if [ -f fbuild-link.bff ]; then
-              fbuild -config fbuild-link.bff -summary phase3_link || fbuild -config fbuild.bff -cache -summary all
+            if [ "$SHARD_COUNT" -gt 1 ]; then
+              libs_done="${STAGE_DIR}/${target}/libs.done"
+              echo "=== Primary Phase 1 (${target}): Building shard_1 ==="
+              run_fbuild "$stats_json" fbuild.bff shard_1
+
+              echo "=== Primary Phase 2 (${target}): Waiting for ${EXPECTED_SECONDARIES} secondary shard .a uploads ==="
+              if [ ! -f "$libs_done" ]; then
+                PRIMARY_WORKER_EXE=$(find "${TOOLS_CACHE_DIR}/fastbuild" -iname "fbuildworker" -type f -print -quit 2>/dev/null || true)
+                if [ -n "$PRIMARY_WORKER_EXE" ]; then
+                  chmod +x "$PRIMARY_WORKER_EXE"
+                  echo "Primary Phase 1 finished early; morphing into fbuildworker during Phase 2 wait to help remaining coordinators..."
+                  "$PRIMARY_WORKER_EXE" -cpus=100% -mode=dedicated > "${RUNNER_TEMP}/primary-fbuildworker.log" 2>&1 &
+                  PRIMARY_WORKER_PID=$!
+                fi
+              fi
+              PHASE2_RC=0
+              python3 "${RUNNER_TEMP}/shard_sync.py" \
+                --mode wait \
+                --done-file "$libs_done" \
+                --secondary-jobs "$SECONDARY_JOB_NAMES" \
+                --timeout 900 || PHASE2_RC=$?
+              if [ -n "${PRIMARY_WORKER_PID:-}" ]; then
+                kill "$PRIMARY_WORKER_PID" >/dev/null 2>&1 || true
+                wait "$PRIMARY_WORKER_PID" 2>/dev/null || true
+                PRIMARY_WORKER_PID=""
+              fi
+              if [ "$PHASE2_RC" -ne 0 ]; then
+                exit "$PHASE2_RC"
+              fi
+
+              python3 "${RUNNER_TEMP}/shard_sync.py" \
+                --mode apply-libs \
+                --stage-dir "$STAGE_DIR" \
+                --target "$target" \
+                --build-dir "${REPO_ROOT}/${cur_bdir}"
+
+              echo "=== Primary Phase 3 (${target}): Final link with mold ==="
+              if [ -f fbuild-link.bff ]; then
+                fbuild -config fbuild-link.bff -summary phase3_link || fbuild -config fbuild.bff -cache -summary all
+              else
+                fbuild -config fbuild.bff -cache -summary all
+              fi
             else
-              fbuild -config fbuild.bff -cache -summary all
+              echo "=== Primary Single-Coordinator Build (${target}) ==="
+              run_fbuild "$stats_json" fbuild.bff all
             fi
 
             python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
               --mode save-lrelease \
-              --pending-json "${RUNNER_TEMP}/lrelease-pending.json" \
+              --pending-json "$lrelease_pending" \
               --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
 
-            echo "=== Primary Phase 4 (${PRIMARY_TARGET}): Waiting briefly for secondary cache delta sync ==="
-            python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait --done-file "$CACHE_DONE" --timeout 90 || echo "Warning: timed out waiting for secondary cache delta"
-
             cd "$REPO_ROOT"
-            if [ "$PRIMARY_TARGET" = "linux_x64" ] || [ "$PRIMARY_TARGET" = "vtest" ]; then
-              package_appimage_target "$PRIMARY_TARGET" "$PRIMARY_BDIR"
+            if [ "$target" = "linux_x64" ] || [ "$target" = "vtest" ]; then
+              package_appimage_target "$target" "$cur_bdir"
             fi
-          else
-            # Secondary coordinator builds its shard and uploads .a libs + cache delta to Primary.
-            CACHE_SNAP="${RUNNER_TEMP}/cache-snap.json"
-            python3 "${RUNNER_TEMP}/shard_sync.py" \
-              --mode snapshot-cache \
-              --fbuild-cache-dir "$PRIMARY_FBCACHE" \
-              --qmlcache-dir "$QMLCACHE_DIR" \
-              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
-              --snapshot "$CACHE_SNAP"
 
-            echo "=== Secondary Shard ${SHARD_INDEX}/${SHARD_COUNT} (${PRIMARY_TARGET}): Building shard_${SHARD_INDEX} ==="
-            run_fbuild "${RUNNER_TEMP}/fbuild-stats.json" fbuild.bff "shard_${SHARD_INDEX}"
+            if [ "$target" = "linux_x64" ] && [ "$TARGET_IDX" -lt "${#TARGET_LIST[@]}" ]; then
+              rm -rf "${REPO_ROOT}/build.release"
+            fi
+            if [ "$target" = "vtest" ] && [ "$RUN_UTEST" != "true" ]; then
+              rm -rf "${REPO_ROOT}/build.debug" "${REPO_ROOT}/build.debug.prev"
+            fi
+          done
 
-            echo "=== Secondary Shard ${SHARD_INDEX}: Uploading .a files to Primary (${PRIMARY_IP}:${CONTROL_PORT}, job '${PRIMARY_JOB_NAME}') ==="
-            python3 "${RUNNER_TEMP}/shard_sync.py" \
-              --mode send-libs \
-              --primary-ip "$PRIMARY_IP" \
-              --port "$CONTROL_PORT" \
-              --shard "$SHARD_INDEX" \
-              --manifest "${RUNNER_TEMP}/shard-manifest.json" \
-              --build-dir "$(pwd)" \
-              --build-job-name "$PRIMARY_JOB_NAME" \
-              --timeout 180
-
-            echo "=== Secondary Shard ${SHARD_INDEX}: Uploading new cache entries to Primary (${PRIMARY_IP}:${CONTROL_PORT}, job '${PRIMARY_JOB_NAME}') ==="
-            python3 "${RUNNER_TEMP}/shard_sync.py" \
-              --mode send-cache \
-              --primary-ip "$PRIMARY_IP" \
-              --port "$CONTROL_PORT" \
-              --shard "$SHARD_INDEX" \
-              --snapshot "$CACHE_SNAP" \
-              --fbuild-cache-dir "$PRIMARY_FBCACHE" \
-              --qmlcache-dir "$QMLCACHE_DIR" \
-              --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
-              --build-job-name "$PRIMARY_JOB_NAME" \
-              --timeout 90 || echo "Warning: cache delta upload skipped"
+          if [ "$SHARD_COUNT" -gt 1 ] && [ "$IS_PRIMARY" != "true" ]; then
             exit 0
           fi
 
-          # ---- Additional targets on Primary using all workers + morphed Secondary coordinators ----
-          if [ "$IS_PRIMARY" = "true" ] && [ -n "$EXTRA_TARGETS_CSV" ]; then
-            IFS=',' read -r -a EXTRA_LIST <<< "$EXTRA_TARGETS_CSV"
-            PREV_DBG_TARGET=""
-            if [ "$PRIMARY_TARGET" = "utest" ]; then
-              PREV_DBG_TARGET="utest"
-            fi
-            for extra_target in "${EXTRA_LIST[@]}"; do
-              [ -z "$extra_target" ] && continue
-              echo "=== Building additional Linux target: ${extra_target} ==="
-              EXTRA_BDIR="$(target_build_dir "$extra_target")"
-              EXTRA_FBCACHE="$(target_fbuild_cache "$extra_target")"
-
-              REUSE_ARGS=()
-              if [ "$extra_target" = "vtest" ] && [ "$PREV_DBG_TARGET" = "utest" ] && [ "$RUN_UTEST" != "true" ] && [ -d "${REPO_ROOT}/build.debug" ]; then
-                rm -rf "${REPO_ROOT}/build.debug.prev"
-                mv "${REPO_ROOT}/build.debug" "${REPO_ROOT}/build.debug.prev"
-                REUSE_ARGS=(-reuse-libs-from "${REPO_ROOT}/build.debug.prev" -reuse-repo-root "$REPO_ROOT")
+          if [ "$SHARD_COUNT" -gt 1 ]; then
+            for target in "${TARGET_LIST[@]}"; do
+              if [ -z "$target" ]; then
+                continue
               fi
-
-              configure_target "$extra_target" "$EXTRA_BDIR" "$EXTRA_FBCACHE" "false"
-              cd "${REPO_ROOT}/${EXTRA_BDIR}"
-              if [ "$extra_target" = "utest" ]; then
-                cp -f fbuild.bff fbuild.raw.bff
-                PREV_DBG_TARGET="utest"
-              fi
-
-              "${RUNNER_TEMP}/fbuild-unity-order" \
-                -compiler-extra-files "${RUNNER_TEMP}/gcc-extra-files.txt" \
-                -worker-connection-limit 32 \
-                -decouple-compile-libs \
-                -autogen-cache-exe "${RUNNER_TEMP}/autogen-cache" \
-                -lrelease-cache-dir "$LRELEASE_CACHE_DIR" \
-                -lrelease-version "$LRELEASE_VERSION" \
-                -lrelease-pending-out "${RUNNER_TEMP}/lrelease-pending-${extra_target}.json" \
-                "${REUSE_ARGS[@]}" \
-                -shard-count 1 \
-                -shard-index 1 \
-                -stats-out "${RUNNER_TEMP}/fbuild-stats-${extra_target}.json" \
-                fbuild.bff
-
-              run_fbuild "${RUNNER_TEMP}/fbuild-stats-${extra_target}.json" fbuild.bff all
-              python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" \
-                --mode save-lrelease \
-                --pending-json "${RUNNER_TEMP}/lrelease-pending-${extra_target}.json" \
-                --cache-dir "$LRELEASE_CACHE_DIR" | tee -a "${RUNNER_TEMP}/lrelease-save.log"
-              cd "$REPO_ROOT"
-              if [ "$extra_target" = "vtest" ]; then
-                package_appimage_target "$extra_target" "$EXTRA_BDIR"
-              fi
-              rm -rf "${REPO_ROOT}/build.debug.prev"
+              cache_done="${STAGE_DIR}/${target}/cache.done"
+              echo "=== Primary Phase 4 (${target}): Waiting briefly for secondary cache delta sync ==="
+              python3 "${RUNNER_TEMP}/shard_sync.py" --mode wait --done-file "$cache_done" --timeout 90 || echo "Warning: timed out waiting for secondary cache delta (${target})"
             done
           fi
 
@@ -2157,7 +2158,7 @@ jobs:
         with:
           name: vtest-comparison-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}
           path: comparison
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload vtest PNG pack artifact
         if: steps.elect.outputs.is_primary == 'true' && inputs.upload_vtest_pngs_artifact != ''
@@ -2214,7 +2215,7 @@ jobs:
         with:
           name: ${{ env.UPLOAD_ARTIFACT_X64 }}
           path: out/MuseScore-Studio-Linux-x86_64.AppImage
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload vtest AppImage artifact
         if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release != 'true' && needs.prepare.outputs.upload_build_artifacts == 'true' && needs.prepare.outputs.build_vtest == 'true'
@@ -2222,7 +2223,7 @@ jobs:
         with:
           name: ${{ env.UPLOAD_ARTIFACT_VTEST }}
           path: out/MuseScore-Studio-Linux-vtest.AppImage
-          retention-days: 14
+          retention-days: 7
 
       - name: Prepare caches and write summary
         id: cache-prep
@@ -2233,7 +2234,7 @@ jobs:
           TARGET_REF: ${{ needs.prepare.outputs.ref }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
-          IS_WARMUP: ${{ needs.prepare.outputs.is_warmup }}
+          SKIP_IF_UNCHANGED: ${{ needs.prepare.outputs.skip_if_unchanged }}
           IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
           NEEDS_REL_CACHE: ${{ needs.prepare.outputs.needs_rel_cache }}
           NEEDS_DBG_CACHE: ${{ needs.prepare.outputs.needs_dbg_cache }}
@@ -2260,7 +2261,7 @@ jobs:
 
           AUTOGEN_STATS=$("${RUNNER_TEMP}/autogen-cache" --autogen-cache-stats 2>/dev/null || echo "autogen-cache: stats unavailable")
           echo "$AUTOGEN_STATS"
-          "${RUNNER_TEMP}/autogen-cache" --autogen-cache-prune --max-mb 256 || true
+          "${RUNNER_TEMP}/autogen-cache" --autogen-cache-prune --max-mb 128 || true
 
           # Remove ephemeral stats logs before saving meta cache.
           rm -f "${QMLCACHE_DIR}/stats.log" "${AUTOGEN_CACHE_DIR}/stats.log"
@@ -2304,12 +2305,12 @@ jobs:
           SAVE_FBUILD_REL="false"
           SAVE_FBUILD_REL_DELTA="false"
           if [ "$NEEDS_REL_CACHE" = "true" ]; then
-            prune_fbuild_dir "$FBUILD_CACHE_REL_DIR" 2048
+            prune_fbuild_dir "$FBUILD_CACHE_REL_DIR" 512
             FBUILD_REL_AFTER=$(find "$FBUILD_CACHE_REL_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
             FBUILD_REL_NEW=$((FBUILD_REL_AFTER - ${FBUILD_REL_COUNT_BEFORE:-0}))
             if [ "$FBUILD_REL_AFTER" -gt 0 ]; then
               if [ "$IS_BASE_BRANCH" = "true" ]; then
-                if [ "$FBUILD_REL_NEW" -ge 5 ] || [ "$IS_WARMUP" = "true" ] || [ -z "$RESTORE_REL_KEY" ] || [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_FBUILD_CACHE" = "true" ]; then
+                if [ "$FBUILD_REL_NEW" -ge 5 ] || [ "$SKIP_IF_UNCHANGED" = "true" ] || [ -z "$RESTORE_REL_KEY" ] || [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_FBUILD_CACHE" = "true" ]; then
                   SAVE_FBUILD_REL="true"
                 fi
               else
@@ -2331,12 +2332,12 @@ jobs:
           SAVE_FBUILD_DBG="false"
           SAVE_FBUILD_DBG_DELTA="false"
           if [ "$NEEDS_DBG_CACHE" = "true" ]; then
-            prune_fbuild_dir "$FBUILD_CACHE_DBG_DIR" 2560
+            prune_fbuild_dir "$FBUILD_CACHE_DBG_DIR" 2048
             FBUILD_DBG_AFTER=$(find "$FBUILD_CACHE_DBG_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
             FBUILD_DBG_NEW=$((FBUILD_DBG_AFTER - ${FBUILD_DBG_COUNT_BEFORE:-0}))
             if [ "$FBUILD_DBG_AFTER" -gt 0 ]; then
               if [ "$IS_BASE_BRANCH" = "true" ]; then
-                if [ "$FBUILD_DBG_NEW" -ge 5 ] || [ "$IS_WARMUP" = "true" ] || [ -z "$RESTORE_DBG_KEY" ] || [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_FBUILD_CACHE" = "true" ]; then
+                if [ "$FBUILD_DBG_NEW" -ge 5 ] || [ "$SKIP_IF_UNCHANGED" = "true" ] || [ -z "$RESTORE_DBG_KEY" ] || [ "$CLEAN_CACHE" = "true" ] || [ "$SKIP_FBUILD_CACHE" = "true" ]; then
                   SAVE_FBUILD_DBG="true"
                 fi
               else
@@ -2400,28 +2401,28 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_CACHE_REL_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
       - name: Save FASTBuild Release branch delta cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_rel_delta == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_DELTA_REL_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
       - name: Save FASTBuild Debug cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_dbg == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_CACHE_DBG_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
       - name: Save FASTBuild Debug branch delta cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_dbg_delta == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_DELTA_DBG_DIR }}
-          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-dbg-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+          key: fbuild-linux-qt${{ needs.prepare.outputs.qt_version }}-x64-dbg-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
       - name: Save meta cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_meta == 'true'
@@ -2451,7 +2452,7 @@ jobs:
           DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
             [
               (
-                map(select(.key | test("^(fbuild-linux-qt[^-]+-(?:rel|rel-delta|dbg|dbg-delta)|meta-linux-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{14}$")))
+                map(select(.key | test("^(fbuild-linux-qt[^-]+-(?:x64-rel|x64-rel-delta|x64-dbg|x64-dbg-delta)|meta-linux-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{14}$")))
                 | map(. + { group: (.key | sub("-[0-9a-f]{12}-[0-9]{14}$"; "")) })
                 | group_by(.group)
                 | map(sort_by(.created_at) | .[:-1])
