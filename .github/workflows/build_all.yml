@@ -14,13 +14,13 @@ on:
         type: string
         default: ""
         required: false
-      windows_portable:
-        description: "Build windows_portable (PortableApps ZIP)"
+      windows_x64:
+        description: "Build windows_x64 (standalone x64 package)"
         type: boolean
         default: true
         required: false
-      windows_x64:
-        description: "Build windows_x64 (standalone x64 package)"
+      windows_portable:
+        description: "Build windows_portable (PortableApps ZIP)"
         type: boolean
         default: true
         required: false
