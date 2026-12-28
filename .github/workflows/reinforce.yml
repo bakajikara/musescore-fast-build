@@ -26,7 +26,6 @@ env:
 jobs:
   plan:
     name: Plan reinforcement
-    if: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
     runs-on: ubuntu-24.04
     outputs:
       target_os: ${{ steps.plan.outputs.target_os }}
@@ -46,8 +45,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_MAX_NODES: ${{ inputs.max_nodes }}
           INPUT_MAX_BONUS: ${{ inputs.max_bonus }}
+          HAS_TAILSCALE: ${{ secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
         run: |
           set -euo pipefail
+          if [ "$HAS_TAILSCALE" != "true" ]; then
+            {
+              echo "target_os=none"
+              echo "target_lane="
+              echo "bonus_count=0"
+              echo "node_matrix=[]"
+            } >> "$GITHUB_OUTPUT"
+            echo "Tailscale secrets not configured; skipping reinforcement."
+            exit 0
+          fi
           python3 scripts/bonus_workers.py \
             --mode plan \
             --max-nodes "${INPUT_MAX_NODES:-20}" \
