@@ -182,6 +182,58 @@ class RollingReleaseTests(unittest.TestCase):
         )
         self.assertIn("Automated daily builds of `musescore/MuseScore@main`.", nightly_body)
 
+    def test_ensure_release_exists_targets_empty_branch_when_present(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="release not found")
+            if cmd[:2] == ["gh", "api"] and cmd[2].endswith("/git/ref/heads/release-empty"):
+                return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+            if cmd[:3] == ["gh", "release", "create"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch.object(rr.subprocess, "run", side_effect=fake_run):
+            rr.ensure_release_exists(
+                repo="bakajikara/musescore-fast-build",
+                tag="test-tag",
+                title="MuseScore Studio (test-tag)",
+                initial_body="body\n",
+            )
+
+        create_cmds = [cmd for cmd in seen_cmds if cmd[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(create_cmds), 1)
+        self.assertIn("--target", create_cmds[0])
+        target_idx = create_cmds[0].index("--target") + 1
+        self.assertEqual(create_cmds[0][target_idx], "release-empty")
+
+        # When release-empty does not exist, fall back cleanly without --target.
+        seen_fallback: list[list[str]] = []
+
+        def fake_run_missing(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_fallback.append(cmd)
+            if cmd[:3] == ["gh", "release", "view"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="release not found")
+            if cmd[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Not Found")
+            if cmd[:3] == ["gh", "release", "create"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with mock.patch.object(rr.subprocess, "run", side_effect=fake_run_missing):
+            rr.ensure_release_exists(
+                repo="bakajikara/musescore-fast-build",
+                tag="test-tag-2",
+                title="MuseScore Studio (test-tag-2)",
+                initial_body="body\n",
+            )
+
+        fallback_create = [cmd for cmd in seen_fallback if cmd[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(fallback_create), 1)
+        self.assertNotIn("--target", fallback_create[0])
+
 
 if __name__ == "__main__":
     unittest.main()

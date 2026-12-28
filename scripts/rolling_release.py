@@ -132,31 +132,42 @@ def fetch_release_body(repo: str, tag: str) -> str | None:
     return res.stdout
 
 
+RELEASE_EMPTY_BRANCH = "release-empty"
+
+
+def branch_exists(repo: str, branch: str) -> bool:
+    """Return True when the given branch ref exists in the GitHub repository."""
+    res = _run_gh(
+        ["gh", "api", f"repos/{repo}/git/ref/heads/{branch}"],
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def ensure_release_exists(repo: str, tag: str, title: str, initial_body: str) -> None:
     """Create the rolling pre-release if it does not already exist."""
     existing = fetch_release_body(repo, tag)
     if existing is not None:
         return
+    create_cmd = [
+        "gh",
+        "release",
+        "create",
+        tag,
+        "--repo",
+        repo,
+        "--title",
+        title,
+    ]
+    # Point release tags at an empty-tree orphan branch when available so auto-generated source archives stay empty.
+    if branch_exists(repo, RELEASE_EMPTY_BRANCH):
+        create_cmd.extend(["--target", RELEASE_EMPTY_BRANCH])
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp:
         tmp.write(initial_body)
         notes_path = tmp.name
     try:
-        res = _run_gh(
-            [
-                "gh",
-                "release",
-                "create",
-                tag,
-                "--repo",
-                repo,
-                "--title",
-                title,
-                "--notes-file",
-                notes_path,
-                "--prerelease",
-            ],
-            check=False,
-        )
+        create_cmd.extend(["--notes-file", notes_path, "--prerelease"])
+        res = _run_gh(create_cmd, check=False)
         if res.returncode != 0:
             # Handle race condition if another job created the tag concurrently.
             if fetch_release_body(repo, tag) is None:
