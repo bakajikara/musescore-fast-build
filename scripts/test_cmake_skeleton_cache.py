@@ -199,7 +199,7 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             build_restore = os.path.join(tmp, "build_restore")
             skel_root = os.path.join(tmp, "cmake-skeleton")
             skel_a = os.path.join(skel_root, "macos_arm64")
-            skel_b = os.path.join(skel_root, "macos_x86_64")
+            skel_b = os.path.join(skel_root, "macos_x64")
             shared_sf = os.path.join(skel_root, "_soundfont")
             sf_src = os.path.join(tmp, "sf_src")
             sf_dst = os.path.join(tmp, "sf_dst")
@@ -237,7 +237,7 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             cmake_skeleton_cache.save_skeleton(
                 build_dir=build_b,
                 cache_dir=skel_b,
-                config_hash="hash_x86_64",
+                config_hash="hash_x64",
                 build_number="261227160",
                 revision="060f3cb",
                 soundfont_dir=sf_src,
@@ -251,7 +251,7 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             hit = cmake_skeleton_cache.restore_skeleton(
                 build_dir=build_restore,
                 cache_dir=skel_b,
-                expected_hash="hash_x86_64",
+                expected_hash="hash_x64",
                 new_build_number="261227170",
                 new_revision="060f3cb",
                 soundfont_dest=sf_dst,

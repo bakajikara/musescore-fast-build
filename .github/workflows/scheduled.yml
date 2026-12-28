@@ -71,7 +71,7 @@ jobs:
       repository: musescore/MuseScore
       ref: main
       macos_arm64: true
-      macos_x86_64: true
+      macos_x64: true
       nodes: 5
       coordinators: 5
       skip_if_unchanged: ${{ inputs.force_rebuild != true }}

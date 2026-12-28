@@ -223,7 +223,7 @@ exit 88
         self.assertEqual(arm_arch, "arm64")
         self.assertEqual(arm_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--debug_info", "OFF"])
 
-        x64_cmd, x64_dir, x64_arch = ucc.build_upstream_macos_cmd("macos_x86_64", "261227130")
+        x64_cmd, x64_dir, x64_arch = ucc.build_upstream_macos_cmd("macos_x64", "261227130")
         self.assertEqual(x64_dir, "build.release")
         self.assertEqual(x64_arch, "x86_64")
         self.assertEqual(x64_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--debug_info", "OFF"])

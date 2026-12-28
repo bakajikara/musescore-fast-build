@@ -1,5 +1,5 @@
 name: "Build: macOS"
-run-name: "${{ format('macOS: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.macos_arm64 && inputs.macos_x86_64 && 'arm64+x86_64') || (inputs.macos_x86_64 && 'x86_64') || 'arm64', inputs.nodes || 5, inputs.coordinators || 5, (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
+run-name: "${{ format('macOS: {0}@{1} ({2}, {3}n/K{4}{5})', inputs.repository || format('{0}/MuseScore', github.repository_owner), inputs.ref || 'main', (inputs.macos_arm64 && inputs.macos_x64 && 'arm64+x64') || (inputs.macos_x64 && 'x64') || 'arm64', inputs.nodes || 5, inputs.coordinators || 5, (inputs.clean_cache || inputs.skip_fbuild_cache) && ', cold' || '') }}"
 
 on:
   workflow_dispatch:
@@ -19,8 +19,8 @@ on:
         type: boolean
         default: true
         required: false
-      macos_x86_64:
-        description: "Build macos_x86_64 (Intel DMG)"
+      macos_x64:
+        description: "Build macos_x64 (Intel DMG)"
         type: boolean
         default: false
         required: false
@@ -74,7 +74,7 @@ on:
         type: boolean
         default: true
         required: false
-      macos_x86_64:
+      macos_x64:
         type: boolean
         default: false
         required: false
@@ -124,7 +124,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: build-macos-${{ inputs.repository || github.repository_owner }}-${{ inputs.ref || 'main' }}-${{ inputs.macos_arm64 }}-${{ inputs.macos_x86_64 }}
+  group: build-macos-${{ inputs.repository || github.repository_owner }}-${{ inputs.ref || 'main' }}-${{ inputs.macos_arm64 }}-${{ inputs.macos_x64 }}
   cancel-in-progress: false
 
 env:
@@ -146,7 +146,7 @@ jobs:
       publish_release: ${{ steps.resolve.outputs.publish_release }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       build_macos_arm64: ${{ steps.resolve.outputs.build_macos_arm64 }}
-      build_macos_x86_64: ${{ steps.resolve.outputs.build_macos_x86_64 }}
+      build_macos_x64: ${{ steps.resolve.outputs.build_macos_x64 }}
       targets_csv: ${{ steps.resolve.outputs.targets_csv }}
       upload_build_artifacts: ${{ steps.resolve.outputs.upload_build_artifacts }}
       repository: ${{ steps.resolve.outputs.repository }}
@@ -179,7 +179,7 @@ jobs:
           INPUT_REPO: ${{ inputs.repository }}
           INPUT_REF: ${{ inputs.ref }}
           INPUT_ARM64: ${{ inputs.macos_arm64 }}
-          INPUT_X64: ${{ inputs.macos_x86_64 }}
+          INPUT_X64: ${{ inputs.macos_x64 }}
           INPUT_NODES: ${{ inputs.nodes }}
           INPUT_COORDS: ${{ inputs.coordinators }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
@@ -242,7 +242,7 @@ jobs:
             TARGETS+=(macos_arm64)
           fi
           if [ "$BUILD_X64" = "true" ]; then
-            TARGETS+=(macos_x86_64)
+            TARGETS+=(macos_x64)
           fi
           TARGETS_CSV=$(IFS=,; echo "${TARGETS[*]}")
 
@@ -364,7 +364,7 @@ jobs:
               fi
             fi
             if [ "$BUILD_X64" = "true" ]; then
-              if ! check_cache_prefix "fbuild-macos-qt${QT_VERSION}-x86_64-rel-${BASE_REF}-"; then
+              if ! check_cache_prefix "fbuild-macos-qt${QT_VERSION}-x64-rel-${BASE_REF}-"; then
                 CACHE_FRESH="false"
               fi
             fi
@@ -420,7 +420,7 @@ jobs:
             echo "publish_release=${PUBLISH_RELEASE}"
             echo "release_tag=${RELEASE_TAG}"
             echo "build_macos_arm64=${BUILD_ARM64}"
-            echo "build_macos_x86_64=${BUILD_X64}"
+            echo "build_macos_x64=${BUILD_X64}"
             echo "targets_csv=${TARGETS_CSV}"
             echo "upload_build_artifacts=${UPLOAD_BUILD_ARTIFACTS}"
             echo "repository=${TARGET_REPO}"
@@ -457,8 +457,8 @@ jobs:
       QT_BASE_DIR: /Users/runner/work/_qt
       FBUILD_CACHE_ARM64_DIR: /Users/runner/work/_fbuild-cache-arm64
       FBUILD_DELTA_ARM64_DIR: /Users/runner/work/_fbuild-delta-arm64
-      FBUILD_CACHE_X64_DIR: /Users/runner/work/_fbuild-cache-x86_64
-      FBUILD_DELTA_X64_DIR: /Users/runner/work/_fbuild-delta-x86_64
+      FBUILD_CACHE_X64_DIR: /Users/runner/work/_fbuild-cache-x64
+      FBUILD_DELTA_X64_DIR: /Users/runner/work/_fbuild-delta-x64
       META_CACHE_DIR: /Users/runner/work/_meta-cache
       TOOLS_CACHE_DIR: /Users/runner/work/_meta-cache/tools
       QMLCACHE_DIR: /Users/runner/work/_meta-cache/qmlcache
@@ -652,25 +652,25 @@ jobs:
           restore-keys: |
             fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-
 
-      - name: Restore FASTBuild x86_64 cache
+      - name: Restore FASTBuild x64 cache
         id: restore-fbuild-x64
-        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_x86_64 == 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_x64 == 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_CACHE_X64_DIR }}
-          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
-            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-${{ needs.prepare.outputs.is_base_branch == 'true' && needs.prepare.outputs.branch_slug || needs.prepare.outputs.base_ref }}-
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-
 
-      - name: Restore FASTBuild x86_64 branch delta cache
-        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_x86_64 == 'true' && needs.prepare.outputs.is_base_branch != 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
+      - name: Restore FASTBuild x64 branch delta cache
+        if: steps.elect.outputs.role == 'coordinator' && needs.prepare.outputs.build_macos_x64 == 'true' && needs.prepare.outputs.is_base_branch != 'true' && inputs.clean_cache != true && inputs.skip_fbuild_cache != true
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FBUILD_DELTA_X64_DIR }}
-          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-
           restore-keys: |
-            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-
+            fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-
 
       - name: Restore meta cache (qmlcache, autogen, tools)
         id: restore-meta
@@ -695,7 +695,7 @@ jobs:
           SUBMODULES_JSON: ${{ needs.prepare.outputs.submodules }}
           IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
           BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
-          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x64 }}
           TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           QT_VERSION: ${{ needs.prepare.outputs.qt_version }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
@@ -1153,7 +1153,7 @@ jobs:
           QT_MODULES_HASH: ${{ needs.prepare.outputs.qt_modules_hash }}
           TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
-          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x64 }}
           DIST_ENABLED: ${{ needs.prepare.outputs.dist_enabled }}
           IS_PRIMARY: ${{ steps.elect.outputs.is_primary }}
           SHARD_INDEX: ${{ steps.elect.outputs.shard_index }}
@@ -1357,7 +1357,7 @@ jobs:
               --stage-dir "$STAGE_DIR" \
               --targets "$TARGETS_CSV" \
               --target-fbuild-cache "macos_arm64=${FBUILD_CACHE_ARM64_DIR}" \
-              --target-fbuild-cache "macos_x86_64=${FBUILD_CACHE_X64_DIR}" \
+              --target-fbuild-cache "macos_x64=${FBUILD_CACHE_X64_DIR}" \
               --qmlcache-dir "$QMLCACHE_DIR" \
               --autogen-cache-dir "$AUTOGEN_CACHE_DIR" \
               >"$SYNC_SERVER_LOG" 2>&1) &
@@ -1535,7 +1535,7 @@ jobs:
           fi
 
           UPLOAD_ARTIFACT_ARM64="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_macOS_arm64_${BRANCH_SLUG}_${SHORT_SHA}")"
-          UPLOAD_ARTIFACT_X64="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_macOS_x86_64_${BRANCH_SLUG}_${SHORT_SHA}")"
+          UPLOAD_ARTIFACT_X64="$(tr '":<>|*?/\\' '_' <<< "MU4_${BUILD_NUMBER}_macOS_x64_${BRANCH_SLUG}_${SHORT_SHA}")"
           {
             echo "UPLOAD_ARTIFACT_ARM64=${UPLOAD_ARTIFACT_ARM64}"
             echo "UPLOAD_ARTIFACT_X64=${UPLOAD_ARTIFACT_X64}"
@@ -1588,7 +1588,7 @@ jobs:
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
-          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x64 }}
         run: |
           set -euo pipefail
           ASSET_ARGS=()
@@ -1596,7 +1596,7 @@ jobs:
             ASSET_ARGS+=(--asset "macos_arm64=out/MuseScore-Studio-macOS-arm64.dmg")
           fi
           if [ "$BUILD_X64" = "true" ] && [ -f "out/MuseScore-Studio-macOS-x86_64.dmg" ]; then
-            ASSET_ARGS+=(--asset "macos_x86_64=out/MuseScore-Studio-macOS-x86_64.dmg")
+            ASSET_ARGS+=(--asset "macos_x64=out/MuseScore-Studio-macOS-x86_64.dmg")
           fi
           if [ "${#ASSET_ARGS[@]}" -eq 0 ]; then
             echo "No macOS release assets to publish."
@@ -1621,8 +1621,8 @@ jobs:
           path: out/MuseScore-Studio-macOS-arm64.dmg
           retention-days: 7
 
-      - name: Upload macos_x86_64 DMG artifact
-        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release != 'true' && needs.prepare.outputs.upload_build_artifacts == 'true' && needs.prepare.outputs.build_macos_x86_64 == 'true'
+      - name: Upload macos_x64 DMG artifact
+        if: steps.elect.outputs.is_primary == 'true' && needs.prepare.outputs.publish_release != 'true' && needs.prepare.outputs.upload_build_artifacts == 'true' && needs.prepare.outputs.build_macos_x64 == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.UPLOAD_ARTIFACT_X64 }}
@@ -1641,7 +1641,7 @@ jobs:
           SKIP_IF_UNCHANGED: ${{ needs.prepare.outputs.skip_if_unchanged }}
           IS_BASE_BRANCH: ${{ needs.prepare.outputs.is_base_branch }}
           BUILD_ARM64: ${{ needs.prepare.outputs.build_macos_arm64 }}
-          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x86_64 }}
+          BUILD_X64: ${{ needs.prepare.outputs.build_macos_x64 }}
           TARGETS_CSV: ${{ needs.prepare.outputs.targets_csv }}
           PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
@@ -1747,7 +1747,7 @@ jobs:
                   --snapshot "${RUNNER_TEMP}/fbuild-base-x64-files.json" \
                   --delta-dir "$FBUILD_DELTA_X64_DIR" \
                   --max-mb 256)
-                echo "x86_64 delta: $DELTA_OUT"
+                echo "x64 delta: $DELTA_OUT"
                 DELTA_FILES=$(printf '%s\n' "$DELTA_OUT" | sed -n 's/.*DELTA_FILES=\([0-9]*\).*/\1/p')
                 if [ "${DELTA_FILES:-0}" -gt 0 ]; then
                   SAVE_X64_DELTA="true"
@@ -1790,7 +1790,7 @@ jobs:
             if [ "$PUBLISH_RELEASE" = "true" ]; then
               echo "- **Release**: \`${RELEASE_TAG}\`"
             fi
-            echo "- **Caches saved**: arm64=\`${SAVE_ARM64}\`, arm64_delta=\`${SAVE_ARM64_DELTA}\`, x86_64=\`${SAVE_X64}\`, x86_64_delta=\`${SAVE_X64_DELTA}\`, meta=\`${SAVE_META}\`"
+            echo "- **Caches saved**: arm64=\`${SAVE_ARM64}\`, arm64_delta=\`${SAVE_ARM64_DELTA}\`, x64=\`${SAVE_X64}\`, x64_delta=\`${SAVE_X64_DELTA}\`, meta=\`${SAVE_META}\`"
             echo "- ${QML_STATS}"
             echo "- ${AUTOGEN_STATS}"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1809,19 +1809,19 @@ jobs:
           path: ${{ env.FBUILD_DELTA_ARM64_DIR }}
           key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-arm64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
-      - name: Save FASTBuild x86_64 cache
+      - name: Save FASTBuild x64 cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_x64 == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_CACHE_X64_DIR }}
-          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
-      - name: Save FASTBuild x86_64 branch delta cache
+      - name: Save FASTBuild x64 branch delta cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_fbuild_x64_delta == 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ env.FBUILD_DELTA_X64_DIR }}
-          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x86_64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
+          key: fbuild-macos-qt${{ needs.prepare.outputs.qt_version }}-x64-rel-delta-${{ needs.prepare.outputs.branch_slug }}-${{ needs.prepare.outputs.short_sha }}-${{ steps.cache-prep.outputs.timestamp }}
 
       - name: Save meta cache
         if: steps.elect.outputs.is_primary == 'true' && always() && steps.cache-prep.outputs.save_meta == 'true'
@@ -1842,7 +1842,7 @@ jobs:
 
           # Keep only the newest entry per (cache_type, arch, qt_version, branch_slug).
           DELETE_IDS=$(printf '%s' "$CACHES" | jq -r '
-            map(select(.key | test("^(fbuild-macos-qt[^-]+-(?:arm64-rel|arm64-rel-delta|x86_64-rel|x86_64-rel-delta)|meta-macos-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{14}$")))
+            map(select(.key | test("^(fbuild-macos-qt[^-]+-(?:arm64-rel|arm64-rel-delta|x64-rel|x64-rel-delta)|meta-macos-qt[^-]+)-.+-[0-9a-f]{12}-[0-9]{14}$")))
             | map(. + { group: (.key | sub("-[0-9a-f]{12}-[0-9]{14}$"; "")) })
             | group_by(.group)
             | map(sort_by(.created_at) | .[:-1])

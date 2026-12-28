@@ -18,13 +18,13 @@ class RollingReleaseTests(unittest.TestCase):
     def test_manifest_round_trip_and_table_render(self) -> None:
         manifest = {
             "windows_portable": {
-                "asset": "MuseScore-Studio-Windows-Portable-x64.zip",
+                "asset": "MuseScore-Studio-Windows-Portable-x86_64.zip",
                 "sha": "ecad6616301eabcdef1234567890",
                 "build_number": "261227063",
                 "updated_at": "2026-12-27 06:40",
             },
             "windows_x64": {
-                "asset": "MuseScore-Studio-Windows-x64.zip",
+                "asset": "MuseScore-Studio-Windows-x86_64.zip",
                 "sha": "ecad6616301eabcdef1234567890",
                 "build_number": "261227063",
                 "updated_at": "2026-12-27 06:41",
@@ -41,11 +41,11 @@ class RollingReleaseTests(unittest.TestCase):
     def test_check_targets_match_sha_detects_missing_and_stale(self) -> None:
         manifest = {
             "windows_portable": {
-                "asset": "MuseScore-Studio-Windows-Portable-x64.zip",
+                "asset": "MuseScore-Studio-Windows-Portable-x86_64.zip",
                 "sha": "ecad6616301e9999",
             },
             "linux_x64": {
-                "asset": "MuseScore-Studio-Linux-x64.AppImage",
+                "asset": "MuseScore-Studio-Linux-x86_64.AppImage",
                 "sha": "1111222233334444",
             },
         }
@@ -101,7 +101,7 @@ class RollingReleaseTests(unittest.TestCase):
             raise AssertionError(f"Unexpected command: {cmd}")
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            asset_path = os.path.join(tmpdir, "MuseScore-Studio-Windows-x64.zip")
+            asset_path = os.path.join(tmpdir, "MuseScore-Studio-Windows-x86_64.zip")
             with open(asset_path, "wb") as fh:
                 fh.write(b"zip")
 
@@ -130,10 +130,10 @@ class RollingReleaseTests(unittest.TestCase):
         final_manifest = rr.parse_manifest(state["body"])
         self.assertIn("macos_arm64", final_manifest)
         self.assertIn("windows_x64", final_manifest)
-        self.assertEqual(final_manifest["windows_x64"]["asset"], "MuseScore-Studio-Windows-x64.zip")
+        self.assertEqual(final_manifest["windows_x64"]["asset"], "MuseScore-Studio-Windows-x86_64.zip")
         self.assertIn(
-            "[`MuseScore-Studio-Windows-x64.zip`]"
-            "(https://github.com/bakajikara/musescore-fast-build/releases/download/nightly/MuseScore-Studio-Windows-x64.zip)",
+            "[`MuseScore-Studio-Windows-x86_64.zip`]"
+            "(https://github.com/bakajikara/musescore-fast-build/releases/download/nightly/MuseScore-Studio-Windows-x86_64.zip)",
             state["body"],
         )
         self.assertGreaterEqual(state["edits"], 2)

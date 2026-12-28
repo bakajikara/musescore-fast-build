@@ -368,7 +368,7 @@ class TestShardSync(unittest.TestCase):
             state = shard_sync.SyncState(
                 expected_shards=1,
                 stage_dir=stage_dir,
-                targets=["macos_arm64", "macos_x86_64"],
+                targets=["macos_arm64", "macos_x64"],
             )
             server = shard_sync.start_sync_server(
                 port=0,
@@ -379,7 +379,7 @@ class TestShardSync(unittest.TestCase):
                 stage_dir=stage_dir,
                 target_fbuild_caches={
                     "macos_arm64": primary_arm_cache,
-                    "macos_x86_64": primary_x64_cache,
+                    "macos_x64": primary_x64_cache,
                 },
             )
             port = int(server.server_address[1])
@@ -387,14 +387,14 @@ class TestShardSync(unittest.TestCase):
                 # Secondary uploads BOTH targets before Primary finishes target 1 (pipelining).
                 shard_sync.send_libs("127.0.0.1", port, 2, arm_manifest, sec_arm_build, target="macos_arm64")
                 shard_sync.send_cache_delta("127.0.0.1", port, 2, arm_snap, sec_arm_cache, sec_qml, target="macos_arm64")
-                shard_sync.send_libs("127.0.0.1", port, 2, x64_manifest, sec_x64_build, target="macos_x86_64")
-                shard_sync.send_cache_delta("127.0.0.1", port, 2, x64_snap, sec_x64_cache, sec_qml, target="macos_x86_64")
+                shard_sync.send_libs("127.0.0.1", port, 2, x64_manifest, sec_x64_build, target="macos_x64")
+                shard_sync.send_cache_delta("127.0.0.1", port, 2, x64_snap, sec_x64_cache, sec_qml, target="macos_x64")
 
                 self.assertTrue(
                     shard_sync.wait_for_marker(os.path.join(stage_dir, "macos_arm64", "libs.done"), timeout_sec=5.0)
                 )
                 self.assertTrue(
-                    shard_sync.wait_for_marker(os.path.join(stage_dir, "macos_x86_64", "libs.done"), timeout_sec=5.0)
+                    shard_sync.wait_for_marker(os.path.join(stage_dir, "macos_x64", "libs.done"), timeout_sec=5.0)
                 )
 
                 # Primary applies target 1 libs without colliding with staged target 2 libs.
@@ -405,7 +405,7 @@ class TestShardSync(unittest.TestCase):
 
                 # Primary then clears/rebuilds for target 2 and applies target 2 libs cleanly.
                 os.remove(os.path.join(primary_build, "src", "libapp.a"))
-                moved_x64 = shard_sync.apply_staged_libs(stage_dir, "macos_x86_64", primary_build)
+                moved_x64 = shard_sync.apply_staged_libs(stage_dir, "macos_x64", primary_build)
                 self.assertEqual(moved_x64, 1)
                 with open(os.path.join(primary_build, "src", "libapp.a"), "rb") as fh:
                     self.assertEqual(fh.read(), b"X86_64-LIB-DATA")

@@ -24,7 +24,7 @@ FASTBUILD_OVERRIDE_KEYS = {
 }
 
 LINUX_TARGETS = {"linux_x64", "vtest", "utest"}
-MACOS_TARGETS = {"macos_arm64": "arm64", "macos_x86_64": "x86_64"}
+MACOS_TARGETS = {"macos_arm64": "arm64", "macos_x64": "x86_64"}
 
 LINKER_FLAG_VARS = (
     "CMAKE_EXE_LINKER_FLAGS",
@@ -498,7 +498,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument(
         "--target",
         default="windows_portable",
-        choices=["windows_portable", "windows_x64", "linux_x64", "vtest", "utest", "macos_arm64", "macos_x86_64"],
+        choices=["windows_portable", "windows_x64", "linux_x64", "vtest", "utest", "macos_arm64", "macos_x64"],
     )
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--real-cmake", default="")

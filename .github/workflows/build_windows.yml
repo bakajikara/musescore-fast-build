@@ -1720,12 +1720,12 @@ jobs:
 
           ASSET_ARGS=()
           if [ "$BUILD_WINDOWS_PORTABLE" = "true" ]; then
-            PORTABLE_ZIP="${RELEASE_DIR}/MuseScore-Studio-Windows-Portable-x64.zip"
+            PORTABLE_ZIP="${RELEASE_DIR}/MuseScore-Studio-Windows-Portable-x86_64.zip"
             (cd out/windows_portable && 7z a -tzip -mx=1 "$(cygpath -w "$PORTABLE_ZIP")" . >/dev/null)
             ASSET_ARGS+=(--asset "windows_portable=$(cygpath -w "$PORTABLE_ZIP")")
           fi
           if [ "$BUILD_WINDOWS_X64" = "true" ]; then
-            X64_ZIP="${RELEASE_DIR}/MuseScore-Studio-Windows-x64.zip"
+            X64_ZIP="${RELEASE_DIR}/MuseScore-Studio-Windows-x86_64.zip"
             (cd out/windows_x64 && 7z a -tzip -mx=1 "$(cygpath -w "$X64_ZIP")" . >/dev/null)
             ASSET_ARGS+=(--asset "windows_x64=$(cygpath -w "$X64_ZIP")")
           fi
