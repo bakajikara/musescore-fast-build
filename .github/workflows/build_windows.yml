@@ -1258,8 +1258,13 @@ jobs:
           fi
           LRELEASE_VERSION="${QT_VERSION}-${LRELEASE_HASH:0:12}"
 
-          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
-          BUILD_MODE=$(tr -d '\r\n' < ./build.artifacts/env/build_mode.env)
+          mkdir -p ./build.artifacts/env
+          if [ -f ./buildscripts/ci/tools/make_build_mode_env.sh ]; then
+            bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
+            BUILD_MODE=$(tr -d '\r\n' < ./build.artifacts/env/build_mode.env)
+          else
+            BUILD_MODE="devel"
+          fi
           bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
           bash ./buildscripts/ci/tools/make_revision_env.sh "${COMMIT_SHA:0:7}"
           MUSESCORE_REVISION=$(tr -d '\r\n' < ./build.artifacts/env/build_revision.env)

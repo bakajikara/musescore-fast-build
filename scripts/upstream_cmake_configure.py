@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,17 @@ LINKER_FLAG_VARS = (
     "CMAKE_SHARED_LINKER_FLAGS",
     "CMAKE_MODULE_LINKER_FLAGS",
 )
+
+SETUP_VS_ENV_RE = re.compile(r"^\s*call\s+[^\r\n]*setup_vs_env\.bat\b", re.IGNORECASE)
+CMAKE_CMD_RE = re.compile(r"^(\s*)(?:cmake(?:\.exe)?)(?=\s|$)", re.IGNORECASE)
+
+
+def is_build_or_install_invocation(args: list[str]) -> bool:
+    """Return True when cmake args invoke build or install steps that should be skipped during configure."""
+    for arg in args:
+        if arg in ("--build", "--install"):
+            return True
+    return False
 
 
 def is_configure_invocation(args: list[str]) -> bool:
@@ -175,6 +188,110 @@ def _to_bash_path(path: str) -> str:
     return os.path.abspath(path).replace("\\", "/")
 
 
+def _batch_quote(arg: str) -> str:
+    """Quote an argument for inclusion in a Windows .cmd batch script."""
+    escaped = arg.replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def _write_shim_cmake_posix(
+    shim_path: str,
+    script_path: str,
+    real_cmake: str,
+    marker_file: str,
+    cache_path: str,
+    linker_path: str = "",
+    linker_flags: str = "",
+    osx_arch: str = "",
+    extra_cmake_args: list[str] | None = None,
+) -> None:
+    """Write a POSIX executable cmake shim script for PATH interception."""
+    cmd_parts = [
+        shlex.quote(_to_bash_path(sys.executable)),
+        shlex.quote(_to_bash_path(script_path)),
+        "--mode",
+        "shim-cmake",
+        "--real-cmake",
+        shlex.quote(_to_bash_path(real_cmake)),
+        "--marker-file",
+        shlex.quote(_to_bash_path(marker_file)),
+        "--cache-path",
+        shlex.quote(cache_path),
+    ]
+    if linker_path:
+        cmd_parts.extend(["--linker", shlex.quote(linker_path)])
+    if linker_flags:
+        cmd_parts.append(f"--linker-flags={shlex.quote(linker_flags)}")
+    if osx_arch:
+        cmd_parts.append(f"--osx-arch={shlex.quote(osx_arch)}")
+    for extra_arg in extra_cmake_args or []:
+        cmd_parts.append(f"--extra-cmake-arg={shlex.quote(extra_arg)}")
+
+    content = "#!/usr/bin/env bash\nexec " + " ".join(cmd_parts) + ' -- "$@"\n'
+    with open(shim_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+    os.chmod(shim_path, os.stat(shim_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _write_shim_cmake_cmd(
+    shim_path: str,
+    script_path: str,
+    real_cmake: str,
+    marker_file: str,
+    cache_path: str,
+    linker_path: str = "",
+    linker_flags: str = "",
+    osx_arch: str = "",
+    extra_cmake_args: list[str] | None = None,
+) -> None:
+    """Write a Windows .cmd cmake shim script invoked via CALL from filtered build.bat."""
+    cmd_parts = [
+        _batch_quote(os.path.abspath(sys.executable)),
+        _batch_quote(os.path.abspath(script_path)),
+        "--mode",
+        "shim-cmake",
+        "--real-cmake",
+        _batch_quote(os.path.abspath(real_cmake)),
+        "--marker-file",
+        _batch_quote(os.path.abspath(marker_file)),
+        "--cache-path",
+        _batch_quote(cache_path),
+    ]
+    if linker_path:
+        cmd_parts.extend(["--linker", _batch_quote(linker_path)])
+    if linker_flags:
+        cmd_parts.append(_batch_quote(f"--linker-flags={linker_flags}"))
+    if osx_arch:
+        cmd_parts.append(_batch_quote(f"--osx-arch={osx_arch}"))
+    for extra_arg in extra_cmake_args or []:
+        cmd_parts.append(_batch_quote(f"--extra-cmake-arg={extra_arg}"))
+
+    content = "@echo off\r\n" + " ".join(cmd_parts) + " -- %*\r\nexit /b %ERRORLEVEL%\r\n"
+    with open(shim_path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
+
+
+def filter_windows_build_bat(bat_text: str, shim_cmake_cmd: str, skip_vs_setup: bool) -> str:
+    """Rewrite direct cmake calls in Windows build.bat to CALL the shim and optionally skip VS env setup."""
+    out_lines: list[str] = []
+    for line in bat_text.splitlines():
+        stripped = line.lstrip()
+        upper = stripped.upper()
+        is_comment = stripped.startswith("::") or upper.startswith("REM ") or upper == "REM"
+        if not is_comment:
+            if skip_vs_setup and SETUP_VS_ENV_RE.match(line):
+                out_lines.append("REM skipped by fast-build (VS env already initialized)")
+                continue
+            cmake_match = CMAKE_CMD_RE.match(line)
+            if cmake_match:
+                indent = cmake_match.group(1)
+                tail = line[cmake_match.end() :]
+                out_lines.append(f'{indent}CALL "{shim_cmake_cmd}"{tail}')
+                continue
+        out_lines.append(line)
+    return "\r\n".join(out_lines) + "\r\n"
+
+
 def _write_bash_env(
     bash_env_path: str,
     script_path: str,
@@ -207,11 +324,17 @@ def _write_bash_env(
     ninja_action = "exit 0" if exit_on_ninja else "return 0"
     bash_shim = ""
     if exit_on_ninja:
-        # Stop upstream vtest build_and_pack.sh right before make_appimage.sh during configure-only pass.
+        # Skip build-dependent packaging helpers during the configure-only pass:
+        # prepare_appdir.sh returns 0 so trailing env scripts still run, while
+        # make_appimage.sh exits 0 so vtest build_and_pack.sh skips its trailing mv.
         bash_shim = """
 bash() {
   for arg in "$@"; do
     case "$arg" in
+      *prepare_appdir.sh)
+        echo "Skipping prepare_appdir.sh under FASTBuild configure shim: $*"
+        return 0
+        ;;
       *make_appimage.sh)
         echo "Skipping make_appimage.sh under FASTBuild configure shim: $*"
         exit 0
@@ -320,6 +443,10 @@ def _run_direct_fallback(
 
 def cmd_shim_cmake(args: argparse.Namespace, forwarded: list[str]) -> int:
     """Intercept cmake calls from upstream scripts, rewriting configure invocations to FASTBuild."""
+    if is_build_or_install_invocation(forwarded):
+        joined = " ".join(forwarded)
+        print(f"Skipping cmake build/install under FASTBuild configure shim: {joined}", flush=True)
+        return 0
     if not is_configure_invocation(forwarded):
         res = subprocess.run([args.real_cmake, *forwarded])
         return res.returncode
@@ -340,22 +467,6 @@ def cmd_shim_cmake(args: argparse.Namespace, forwarded: list[str]) -> int:
     return res.returncode
 
 
-def build_upstream_windows_cmd(target: str, build_number: str) -> list[str]:
-    """Build the upstream buildscripts\\ci\\windows\\build.bat command line for a Windows target."""
-    portable_flag = "ON" if target == "windows_portable" else "OFF"
-    return [
-        "cmd",
-        "/c",
-        "buildscripts\\ci\\windows\\build.bat",
-        "--portable",
-        portable_flag,
-        "-n",
-        build_number,
-        "--debug_info",
-        "OFF",
-    ]
-
-
 def _script_supports_flag(script_path: str, flag: str) -> bool:
     """Return True if the upstream CI build script file mentions flag."""
     if not script_path or not os.path.isfile(script_path):
@@ -367,11 +478,41 @@ def _script_supports_flag(script_path: str, flag: str) -> bool:
         return False
 
 
+def build_upstream_windows_cmd(
+    target: str,
+    build_number: str,
+    repo_dir: str = "",
+    script_path_override: str = "",
+) -> list[str]:
+    """Build the upstream buildscripts\\ci\\windows\\build.bat command line for a Windows target."""
+    portable_flag = "ON" if target == "windows_portable" else "OFF"
+    script_path = os.path.join(repo_dir, "buildscripts", "ci", "windows", "build.bat") if repo_dir else ""
+    cmd = [
+        "cmd",
+        "/c",
+        script_path_override or "buildscripts\\ci\\windows\\build.bat",
+        "--portable",
+        portable_flag,
+        "-n",
+        build_number,
+    ]
+    if not repo_dir or _script_supports_flag(script_path, "--build_mode"):
+        cmd.extend(["--build_mode", "devel"])
+    if not repo_dir or _script_supports_flag(script_path, "--debug_info"):
+        cmd.extend(["--debug_info", "OFF"])
+    return cmd
+
+
 def build_upstream_linux_cmd(target: str, build_number: str, repo_dir: str = "") -> tuple[list[str], str]:
     """Build the upstream Linux CI script command line and expected build directory."""
     if target == "linux_x64":
-        cmd = ["bash", "./buildscripts/ci/linux/build.sh", "-n", build_number, "--arch", "x86_64", "--build-pipewire"]
         script_path = os.path.join(repo_dir, "buildscripts", "ci", "linux", "build.sh") if repo_dir else ""
+        cmd = ["bash", "./buildscripts/ci/linux/build.sh", "-n", build_number]
+        if not repo_dir or _script_supports_flag(script_path, "--build_mode"):
+            cmd.extend(["--build_mode", "devel"])
+        if repo_dir and _script_supports_flag(script_path, "--arch"):
+            cmd.extend(["--arch", "x86_64"])
+        cmd.append("--build-pipewire")
         if not repo_dir or _script_supports_flag(script_path, "--debug_info"):
             cmd.extend(["--debug_info", "OFF"])
         return (cmd, "build.release")
@@ -386,15 +527,17 @@ def build_upstream_macos_cmd(target: str, build_number: str, repo_dir: str = "")
     """Build the upstream macOS CI script command line, build dir, and single-arch override."""
     if target not in MACOS_TARGETS:
         raise ValueError(f"Unsupported macOS target: {target}")
-    cmd = ["bash", "./buildscripts/ci/macos/build.sh", "-n", build_number]
     script_path = os.path.join(repo_dir, "buildscripts", "ci", "macos", "build.sh") if repo_dir else ""
+    cmd = ["bash", "./buildscripts/ci/macos/build.sh", "-n", build_number]
+    if not repo_dir or _script_supports_flag(script_path, "--build_mode"):
+        cmd.extend(["--build_mode", "devel"])
     if not repo_dir or _script_supports_flag(script_path, "--debug_info"):
         cmd.extend(["--debug_info", "OFF"])
     return (cmd, "build.release", MACOS_TARGETS[target])
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
-    """Run upstream build script under a BASH_ENV FASTBuild configure shim."""
+    """Run upstream build script under a FASTBuild configure shim."""
     repo_dir = os.path.abspath(args.repo_dir)
     real_cmake = args.real_cmake or shutil.which("cmake")
     if not real_cmake:
@@ -405,6 +548,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
     is_macos_target = args.target in MACOS_TARGETS
     osx_arch = args.osx_arch
     extra_cmake_args = list(args.extra_cmake_arg or [])
+    build_bat = ""
     if is_linux_target:
         cmd, expected_build_dir = build_upstream_linux_cmd(args.target, args.build_number, repo_dir=repo_dir)
         if args.target == "linux_x64" and "--debug_info" not in cmd:
@@ -441,15 +585,18 @@ def cmd_configure(args: argparse.Namespace) -> int:
                 linker_path=args.linker,
                 target=args.target,
             )
-        cmd = build_upstream_windows_cmd(args.target, args.build_number)
+        cmd = build_upstream_windows_cmd(args.target, args.build_number, repo_dir=repo_dir)
+        if "--debug_info" not in cmd:
+            extra_cmake_args.append("-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=")
         expected_build_dir = "build.release"
 
     with tempfile.TemporaryDirectory(prefix="fb-cmake-shim-") as tmp_dir:
         bash_env_path = os.path.join(tmp_dir, "bash_env.sh")
         marker_file = os.path.join(tmp_dir, "configure-ran.json")
+        script_abs = os.path.abspath(__file__)
         _write_bash_env(
             bash_env_path=bash_env_path,
-            script_path=os.path.abspath(__file__),
+            script_path=script_abs,
             real_cmake=real_cmake,
             marker_file=marker_file,
             cache_path=args.cache_path,
@@ -465,6 +612,49 @@ def cmd_configure(args: argparse.Namespace) -> int:
         env = os.environ.copy()
         env["BASH_ENV"] = _to_bash_path(bash_env_path)
         env["CMAKE_GENERATOR"] = "FASTBuild"
+
+        if is_linux_target or is_macos_target:
+            shim_bin = os.path.join(tmp_dir, "bin")
+            os.makedirs(shim_bin, exist_ok=True)
+            _write_shim_cmake_posix(
+                shim_path=os.path.join(shim_bin, "cmake"),
+                script_path=script_abs,
+                real_cmake=real_cmake,
+                marker_file=marker_file,
+                cache_path=args.cache_path,
+                linker_path=args.linker,
+                linker_flags=args.linker_flags,
+                osx_arch=osx_arch,
+                extra_cmake_args=extra_cmake_args,
+            )
+            env["PATH"] = shim_bin + os.pathsep + env.get("PATH", "")
+        else:
+            shim_cmake_cmd = os.path.join(tmp_dir, "shim_cmake.cmd")
+            _write_shim_cmake_cmd(
+                shim_path=shim_cmake_cmd,
+                script_path=script_abs,
+                real_cmake=real_cmake,
+                marker_file=marker_file,
+                cache_path=args.cache_path,
+                linker_path=args.linker,
+                linker_flags=args.linker_flags,
+                osx_arch=osx_arch,
+                extra_cmake_args=extra_cmake_args,
+            )
+            with open(build_bat, "r", encoding="utf-8", errors="replace") as fh:
+                raw_bat = fh.read()
+            skip_vs_setup = bool(env.get("VCINSTALLDIR") or env.get("VSCMD_VER"))
+            filtered_bat = filter_windows_build_bat(raw_bat, shim_cmake_cmd=shim_cmake_cmd, skip_vs_setup=skip_vs_setup)
+            if filtered_bat.replace("\r\n", "\n") != raw_bat.replace("\r\n", "\n"):
+                tmp_build_bat = os.path.join(tmp_dir, "build_shim.bat")
+                with open(tmp_build_bat, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(filtered_bat)
+                cmd = build_upstream_windows_cmd(
+                    args.target,
+                    args.build_number,
+                    repo_dir=repo_dir,
+                    script_path_override=tmp_build_bat,
+                )
 
         print(f"Running upstream build script under FASTBuild configure shim: {' '.join(cmd)}", flush=True)
         res = subprocess.run(cmd, cwd=repo_dir, env=env)

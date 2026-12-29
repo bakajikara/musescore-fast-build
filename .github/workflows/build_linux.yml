@@ -1528,8 +1528,13 @@ jobs:
           echo "GCC ExtraFiles:"
           cat "${RUNNER_TEMP}/gcc-extra-files.txt"
 
-          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
-          BUILD_MODE=$(tr -d '\r\n' < ./build.artifacts/env/build_mode.env)
+          mkdir -p ./build.artifacts/env
+          if [ -f ./buildscripts/ci/tools/make_build_mode_env.sh ]; then
+            bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m devel
+            BUILD_MODE=$(tr -d '\r\n' < ./build.artifacts/env/build_mode.env)
+          else
+            BUILD_MODE="devel"
+          fi
           bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
           bash ./buildscripts/ci/tools/make_revision_env.sh "${COMMIT_SHA:0:7}"
           MUSESCORE_REVISION=$(tr -d '\r\n' < ./build.artifacts/env/build_revision.env)
@@ -1702,7 +1707,7 @@ jobs:
               --out "$pre_snap"
 
             if [ "$target" = "linux_x64" ]; then
-              bash ./buildscripts/ci/linux/package.sh --arch x86_64 --build-pipewire
+              bash ./buildscripts/ci/linux/package.sh --build_mode "$BUILD_MODE" --arch x86_64 --build-pipewire
               local built_app
               built_app=$(ls -1t build.artifacts/MuseScore-Studio-*.AppImage | grep -v 'vtest' | head -n 1)
               cp -f "$built_app" "$out_appimage"
@@ -1773,7 +1778,9 @@ jobs:
 
             if python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" "${restore_args[@]}"; then
               # Refresh build.artifacts/env files expected by package.sh on skeleton hit.
-              bash ./buildscripts/ci/tools/make_release_channel_env.sh -c "$BUILD_MODE"
+              if [ -f ./buildscripts/ci/tools/make_release_channel_env.sh ]; then
+                bash ./buildscripts/ci/tools/make_release_channel_env.sh -c "$BUILD_MODE"
+              fi
               bash ./buildscripts/ci/tools/make_version_env.sh "$BUILD_NUMBER"
               bash ./buildscripts/ci/tools/make_revision_env.sh "$MUSESCORE_REVISION"
               bash ./buildscripts/ci/tools/make_branch_env.sh "$TARGET_REF"

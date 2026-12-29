@@ -65,6 +65,18 @@ class TestCMakeSkeletonCache(unittest.TestCase):
             h8 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
             self.assertNotEqual(h7, h8)
 
+            os.makedirs(os.path.join(tmp, "buildscripts", "ci", "macos"), exist_ok=True)
+            with open(os.path.join(tmp, "buildscripts", "ci", "macos", "build.sh"), "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env bash\necho macos v1\n")
+            h9 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
+            self.assertNotEqual(h8, h9)
+
+            os.makedirs(os.path.join(tmp, "buildscripts", "ci", "tools"), exist_ok=True)
+            with open(os.path.join(tmp, "buildscripts", "ci", "tools", "get_app_build_mode.sh"), "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env bash\necho dev\n")
+            h10 = cmake_skeleton_cache.compute_cmake_config_hash(tmp, ["qt=6.11.2"])
+            self.assertNotEqual(h9, h10)
+
     def test_save_and_restore_patches_build_number_revision_and_install_extras(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             build1 = os.path.join(tmp, "build1")

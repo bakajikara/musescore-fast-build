@@ -65,17 +65,17 @@ This document tracks workarounds currently applied in `musescore-fast-build` to 
 - **When removable**:
   - If upstream sets `SOURCE_DATE_EPOCH` or passes deterministic flags to `rcc` by default.
 
-## 6. Upstream `install-qt-action` pinning & `ninja_build.sh` / `build.bat` shim
+## 6. Upstream `install-qt-action` pinning & CMake Presets / legacy `ninja_build.sh` shim
 
 - **Where**:
   - `.github/workflows/build_windows.yml` and `.github/workflows/build_linux.yml` (`aqtsource` / `py7zrversion` on `jurplel/install-qt-action@v4`)
-  - `scripts/upstream_cmake_configure.py` (`rewrite_cmake_args`, `_normalize_define_arg`)
+  - `scripts/upstream_cmake_configure.py` (`rewrite_cmake_args`, `filter_windows_build_bat`, `cmd_shim_cmake`)
 - **What**:
   - Pins `aqtsource` and `py7zrversion` to git URLs matching upstream workflows (`aqtinstall#1000`).
-  - Rewrites `-GNinja` to `-G FASTBuild`, strips literal outer `"` characters from Windows `cmd.exe` `-DKEY="VAL"` arguments, overrides `CMAKE_OSX_ARCHITECTURES` to a single arch (`arm64` or `x86_64`) on macOS, and skips `make_appimage.sh` during the Linux configure pass.
+  - Intercepts upstream `cmake --fresh --preset <ci-*>` (and legacy `ninja_build.sh` `-GNinja`) invocations, appends `-G FASTBuild` plus FASTBuild cache/linker/single-arch overrides, skips `cmake --build`, `cmake --install`, `prepare_appdir.sh`, and `make_appimage.sh` during the configure-only pass, and on Windows filters `build.bat` to invoke the `cmake` shim via `CALL` and skip redundant `setup_vs_env.bat` calls.
 - **When removable**:
   - `aqtsource`/`py7zrversion` can be removed once upstream workflows drop them.
-  - Once upstream `musescore/MuseScore#36224` (CMake Presets) merges and removes `ninja_build.sh`, replace the `-GNinja` rewrite path in `scripts/upstream_cmake_configure.py` with `CMakeUserPresets.json` inheritance and remove the legacy `ninja_build.sh` handling cleanly.
+  - Legacy `ninja_build.sh` / `--arch` / `make_release_channel_env.sh` / `applebuild` compatibility can be removed once all active release and feature branches (such as `4.7`) have adopted upstream `musescore/MuseScore#36224` (`CMakePresets.json`).
 
 ## 7. Ubuntu 24.04 runner CMake fallback & `apt` `.deb` archive cache
 

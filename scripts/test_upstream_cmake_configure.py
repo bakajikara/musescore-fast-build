@@ -221,28 +221,37 @@ exit 88
         arm_cmd, arm_dir, arm_arch = ucc.build_upstream_macos_cmd("macos_arm64", "261227130")
         self.assertEqual(arm_dir, "build.release")
         self.assertEqual(arm_arch, "arm64")
-        self.assertEqual(arm_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--debug_info", "OFF"])
+        self.assertEqual(
+            arm_cmd,
+            ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--build_mode", "devel", "--debug_info", "OFF"],
+        )
 
         x64_cmd, x64_dir, x64_arch = ucc.build_upstream_macos_cmd("macos_x64", "261227130")
         self.assertEqual(x64_dir, "build.release")
         self.assertEqual(x64_arch, "x86_64")
-        self.assertEqual(x64_cmd, ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--debug_info", "OFF"])
+        self.assertEqual(
+            x64_cmd,
+            ["bash", "./buildscripts/ci/macos/build.sh", "-n", "261227130", "--build_mode", "devel", "--debug_info", "OFF"],
+        )
 
-        # Older branches without --debug_info in build.sh must omit the unknown CLI flag.
+        # Older branches without --debug_info or --build_mode in build.sh must omit unknown CLI flags.
         with tempfile.TemporaryDirectory() as tmp:
             mac_sh = os.path.join(tmp, "buildscripts", "ci", "macos", "build.sh")
             lin_sh = os.path.join(tmp, "buildscripts", "ci", "linux", "build.sh")
             os.makedirs(os.path.dirname(mac_sh))
             os.makedirs(os.path.dirname(lin_sh))
             with open(mac_sh, "w", encoding="utf-8") as fh:
-                fh.write("#!/usr/bin/env bash\n# legacy build.sh without debug flag\n")
+                fh.write("#!/usr/bin/env bash\n# legacy build.sh without debug or build_mode flag\n")
             with open(lin_sh, "w", encoding="utf-8") as fh:
-                fh.write("#!/usr/bin/env bash\n# legacy build.sh without debug flag\n")
+                fh.write("#!/usr/bin/env bash\n# legacy build.sh with --arch and --build_mode\n")
 
             legacy_mac_cmd, _, _ = ucc.build_upstream_macos_cmd("macos_arm64", "261227130", repo_dir=tmp)
             legacy_lin_cmd, _ = ucc.build_upstream_linux_cmd("linux_x64", "261227130", repo_dir=tmp)
             self.assertNotIn("--debug_info", legacy_mac_cmd)
+            self.assertNotIn("--build_mode", legacy_mac_cmd)
             self.assertNotIn("--debug_info", legacy_lin_cmd)
+            self.assertIn("--arch", legacy_lin_cmd)
+            self.assertIn("--build_mode", legacy_lin_cmd)
 
         got = ucc.rewrite_cmake_args(
             [
@@ -265,6 +274,227 @@ exit 88
         self.assertNotIn("-DMUE_BUILD_MACOS_INTEGRATION=ON", got)
         self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG", got)
         self.assertNotIn("-UCMAKE_CXX_FLAGS_RELWITHDEBINFO", got)
+
+    def test_cmd_shim_cmake_skips_build_and_install_and_rewrites_presets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cmake = os.path.join(tmp, "fake_cmake.py")
+            log_file = os.path.join(tmp, "invocations.jsonl")
+            marker = os.path.join(tmp, "marker.json")
+            with open(fake_cmake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""#!{sys.executable}
+import json, sys
+with open({log_file!r}, "a", encoding="utf-8") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\\n")
+"""
+                )
+            os.chmod(fake_cmake, os.stat(fake_cmake).st_mode | stat.S_IXUSR)
+
+            base_argv = [
+                "--mode",
+                "shim-cmake",
+                "--real-cmake",
+                fake_cmake,
+                "--marker-file",
+                marker,
+                "--cache-path",
+                "/tmp/fb-cache",
+                "--linker-flags=-fuse-ld=mold",
+                "--",
+            ]
+
+            # Build and install invocations must be skipped without calling real cmake.
+            rc_build = ucc.main(base_argv + ["--build", "build.release"])
+            rc_install = ucc.main(base_argv + ["--install", "build.release", "--strip"])
+            self.assertEqual(rc_build, 0)
+            self.assertEqual(rc_install, 0)
+            self.assertFalse(os.path.exists(log_file))
+            self.assertFalse(os.path.exists(marker))
+
+            # Script (-P) and version queries must pass through untouched.
+            rc_script = ucc.main(base_argv + ["-P", "version.cmake"])
+            rc_version = ucc.main(base_argv + ["--version"])
+            self.assertEqual(rc_script, 0)
+            self.assertEqual(rc_version, 0)
+            self.assertFalse(os.path.exists(marker))
+
+            # Preset configure invocation must inherit --preset and append -G FASTBuild + overrides.
+            rc_cfg = ucc.main(
+                base_argv
+                + [
+                    "--fresh",
+                    "--preset",
+                    "ci-linux-appimage-no-debug-info",
+                    "-DMUSE_APP_BUILD_MODE=dev",
+                    "-DCMAKE_BUILD_NUMBER=261229150",
+                ]
+            )
+            self.assertEqual(rc_cfg, 0)
+            self.assertTrue(os.path.isfile(marker))
+
+            with open(log_file, "r", encoding="utf-8") as fh:
+                calls = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0], ["-P", "version.cmake"])
+            self.assertEqual(calls[1], ["--version"])
+            cfg_args = calls[2]
+            self.assertIn("--fresh", cfg_args)
+            self.assertIn("--preset", cfg_args)
+            self.assertEqual(cfg_args[cfg_args.index("--preset") + 1], "ci-linux-appimage-no-debug-info")
+            self.assertIn("-G", cfg_args)
+            self.assertEqual(cfg_args[cfg_args.index("-G") + 1], "FASTBuild")
+            self.assertIn("-DMUSE_COMPILE_USE_PCH=OFF", cfg_args)
+            self.assertIn("-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold", cfg_args)
+
+    def test_build_upstream_commands_adapt_to_presets_and_legacy_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            win_bat = os.path.join(tmp, "buildscripts", "ci", "windows", "build.bat")
+            lin_sh = os.path.join(tmp, "buildscripts", "ci", "linux", "build.sh")
+            mac_sh = os.path.join(tmp, "buildscripts", "ci", "macos", "build.sh")
+            for p in (win_bat, lin_sh, mac_sh):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+
+            # Preset-era scripts: Linux drops --arch; Windows/Linux/macOS require --build_mode and support --debug_info.
+            with open(win_bat, "w", encoding="utf-8") as fh:
+                fh.write('IF /I "%~1" == "--build_mode" SET BUILD_MODE=%~2\nIF /I "%~1" == "--debug_info" SET DEBUG_INFO=%~2\n')
+            with open(lin_sh, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env bash\n# --build_mode --debug_info --build-pipewire\n")
+            with open(mac_sh, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env bash\n# --build_mode --debug_info\n")
+
+            win_cmd = ucc.build_upstream_windows_cmd("windows_x64", "261229150", repo_dir=tmp)
+            lin_cmd, lin_dir = ucc.build_upstream_linux_cmd("linux_x64", "261229150", repo_dir=tmp)
+            mac_cmd, mac_dir, _ = ucc.build_upstream_macos_cmd("macos_arm64", "261229150", repo_dir=tmp)
+
+            self.assertEqual(win_cmd[win_cmd.index("--build_mode") + 1], "devel")
+            self.assertEqual(win_cmd[win_cmd.index("--debug_info") + 1], "OFF")
+            self.assertEqual(lin_dir, "build.release")
+            self.assertNotIn("--arch", lin_cmd)
+            self.assertEqual(lin_cmd[lin_cmd.index("--build_mode") + 1], "devel")
+            self.assertEqual(lin_cmd[lin_cmd.index("--debug_info") + 1], "OFF")
+            self.assertEqual(mac_dir, "build.release")
+            self.assertEqual(mac_cmd[mac_cmd.index("--build_mode") + 1], "devel")
+            self.assertEqual(mac_cmd[mac_cmd.index("--debug_info") + 1], "OFF")
+
+            # Legacy Windows build.bat without --build_mode or --debug_info must omit both flags.
+            with open(win_bat, "w", encoding="utf-8") as fh:
+                fh.write('IF /I "%1" == "-n" SET BUILD_NUMBER=%2\nIF /I "%1" == "--portable" SET BUILD_WIN_PORTABLE=%2\n')
+            legacy_win_cmd = ucc.build_upstream_windows_cmd("windows_portable", "261229150", repo_dir=tmp)
+            self.assertNotIn("--build_mode", legacy_win_cmd)
+            self.assertNotIn("--debug_info", legacy_win_cmd)
+
+    def test_filter_windows_build_bat_skips_vs_setup_and_wraps_cmake(self) -> None:
+        preset_bat = (
+            "REM @echo off\n"
+            "REM cmake comment must stay untouched\n"
+            "CALL buildscripts\\tools\\setup_vs_env.bat\n"
+            "cmake --fresh --preset %PRESET% ^\n"
+            "    -DMUSE_APP_BUILD_MODE=%MUSE_APP_BUILD_MODE% || EXIT /b 1\n"
+            "cmake --build build.release || EXIT /b 1\n"
+            "cmake --install build.release || EXIT /b 1\n"
+            "bash ./buildscripts/ci/tools/make_version_env.sh %BUILD_NUMBER%\n"
+        )
+        shim_cmd = r"C:\Temp\fb-cmake-shim\shim_cmake.cmd"
+        filtered = ucc.filter_windows_build_bat(preset_bat, shim_cmake_cmd=shim_cmd, skip_vs_setup=True)
+        self.assertIn("\r\n", filtered)
+        self.assertIn("REM cmake comment must stay untouched", filtered)
+        self.assertNotIn("CALL buildscripts\\tools\\setup_vs_env.bat", filtered)
+        self.assertIn(f'CALL "{shim_cmd}" --fresh --preset %PRESET% ^', filtered)
+        self.assertIn(f'CALL "{shim_cmd}" --build build.release || EXIT /b 1', filtered)
+        self.assertIn(f'CALL "{shim_cmd}" --install build.release || EXIT /b 1', filtered)
+
+        kept_vs = ucc.filter_windows_build_bat(preset_bat, shim_cmake_cmd=shim_cmd, skip_vs_setup=False)
+        self.assertIn("CALL buildscripts\\tools\\setup_vs_env.bat", kept_vs)
+
+        legacy_bat = 'ECHO "MuseScore build"\nCALL ninja_build.bat -t installrelwithdebinfo || exit /b 1\n'
+        filtered_legacy = ucc.filter_windows_build_bat(legacy_bat, shim_cmake_cmd=shim_cmd, skip_vs_setup=True)
+        self.assertIn("CALL ninja_build.bat -t installrelwithdebinfo", filtered_legacy)
+        self.assertNotIn(shim_cmd, filtered_legacy)
+
+    def test_posix_preset_configure_skips_build_install_and_prepare_appdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cmake = os.path.join(tmp, "fake_cmake.py")
+            log_file = os.path.join(tmp, "cmake_calls.jsonl")
+            marker = os.path.join(tmp, "marker.json")
+            bash_env = os.path.join(tmp, "bash_env.sh")
+            shim_bin = os.path.join(tmp, "bin")
+            os.makedirs(shim_bin)
+
+            with open(fake_cmake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""#!{sys.executable}
+import json, sys
+with open({log_file!r}, "a", encoding="utf-8") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1:3] == ["-P", "version.cmake"]:
+    print("-- MUSE_APP_VERSION 4.7.0")
+"""
+                )
+            os.chmod(fake_cmake, os.stat(fake_cmake).st_mode | stat.S_IXUSR)
+
+            ucc._write_bash_env(
+                bash_env_path=bash_env,
+                script_path=os.path.abspath(ucc.__file__),
+                real_cmake=fake_cmake,
+                marker_file=marker,
+                cache_path="/tmp/fb-cache",
+                linker_path="",
+                revision="fef33b2",
+                target_ref="main",
+                linker_flags="-fuse-ld=mold",
+                exit_on_ninja=True,
+            )
+            ucc._write_shim_cmake_posix(
+                shim_path=os.path.join(shim_bin, "cmake"),
+                script_path=os.path.abspath(ucc.__file__),
+                real_cmake=fake_cmake,
+                marker_file=marker,
+                cache_path="/tmp/fb-cache",
+                linker_path="",
+                linker_flags="-fuse-ld=mold",
+            )
+
+            # Simulate PR #36224 linux/build.sh + vtest make_appimage.sh flow.
+            mock_version = os.path.join(tmp, "make_version_env.sh")
+            with open(mock_version, "w", encoding="utf-8") as fh:
+                fh.write(
+                    """#!/usr/bin/env bash
+set -euo pipefail
+VER=$(cmake -P version.cmake | sed -n -e 's/^.*MUSE_APP_VERSION  *//p')
+echo "VERSION=${VER}.$1"
+"""
+                )
+
+            mock_build = os.path.join(tmp, "mock_preset_build.sh")
+            with open(mock_build, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"""#!/usr/bin/env bash
+set -euo pipefail
+cmake --fresh --preset ci-linux-appimage-no-debug-info -DMUSE_APP_BUILD_MODE=dev
+cmake --build build.release
+cmake --install build.release --strip
+command cmake --build build.release
+bash ./buildscripts/ci/linux/tools/prepare_appdir.sh build.release 4portabledev
+bash "{mock_version}" 261229150
+bash ./buildscripts/ci/linux/tools/make_appimage.sh /nonexistent foo.AppImage
+exit 88
+"""
+                )
+
+            env = os.environ.copy()
+            env["BASH_ENV"] = bash_env
+            env["PATH"] = shim_bin + os.pathsep + env.get("PATH", "")
+            res = subprocess.run(["bash", mock_build], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
+            self.assertIn("VERSION=4.7.0.261229150", res.stdout)
+            self.assertTrue(os.path.isfile(marker))
+
+            with open(log_file, "r", encoding="utf-8") as fh:
+                calls = [json.loads(line) for line in fh if line.strip()]
+            # Only configure and -P version.cmake should hit real_cmake; all --build/--install calls are skipped.
+            self.assertEqual(len(calls), 2)
+            self.assertIn("ci-linux-appimage-no-debug-info", calls[0])
+            self.assertEqual(calls[1], ["-P", "version.cmake"])
 
 
 if __name__ == "__main__":

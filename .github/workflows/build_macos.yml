@@ -1180,8 +1180,11 @@ jobs:
             SF_VERSION_BEFORE=$(tr -d '\r\n' < share/sound/MuseScore_General_version.txt)
           fi
 
-          # Upstream buildscripts/ci/macos/build.sh reads build.artifacts/env/build_mode.env.
-          bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m "$BUILD_MODE"
+          # Legacy buildscripts/ci/macos/build.sh reads build.artifacts/env/build_mode.env.
+          mkdir -p ./build.artifacts/env
+          if [ -f ./buildscripts/ci/tools/make_build_mode_env.sh ]; then
+            bash ./buildscripts/ci/tools/make_build_mode_env.sh -e workflow_dispatch -m "$BUILD_MODE"
+          fi
           bash ./buildscripts/ci/tools/make_build_number.sh "$BUILD_NUMBER"
 
           target_fbuild_cache() {
@@ -1193,12 +1196,13 @@ jobs:
 
           package_macos_target() {
             local target="$1"
-            rm -rf applebuild build.artifacts/MuseScore-Studio-*.dmg
+            rm -rf applebuild build.install build.artifacts/MuseScore-Studio-*.dmg
             cmake --install build.release
 
             # CMake's FASTBuild generator does not support Swift yet, so MUE_BUILD_MACOS_INTEGRATION=OFF
             # omits the optional QuickLook .appex. Skip .appex references in package.sh when absent.
-            if [ ! -d "applebuild/mscore.app/Contents/PlugIns/MuseScoreQuickLookPreviewExtension.appex" ]; then
+            if [ ! -d "build.install/mscore.app/Contents/PlugIns/MuseScoreQuickLookPreviewExtension.appex" ] \
+              && [ ! -d "applebuild/mscore.app/Contents/PlugIns/MuseScoreQuickLookPreviewExtension.appex" ]; then
               python3 - <<'PY'
           import re
           path = "buildscripts/packaging/macOS/package.sh"
@@ -1221,7 +1225,11 @@ jobs:
           PY
             fi
 
-            bash ./buildscripts/ci/macos/package.sh
+            if grep -q -- '--build_mode' ./buildscripts/ci/macos/package.sh; then
+              bash ./buildscripts/ci/macos/package.sh --build_mode "$BUILD_MODE"
+            else
+              bash ./buildscripts/ci/macos/package.sh
+            fi
             mkdir -p out
             local built_dmg
             built_dmg=$(ls -1t build.artifacts/MuseScore-Studio-*.dmg | head -n 1)
@@ -1270,7 +1278,9 @@ jobs:
             fi
 
             if python3 "${RUNNER_TEMP}/cmake_skeleton_cache.py" "${restore_args[@]}"; then
-              bash ./buildscripts/ci/tools/make_release_channel_env.sh -c dev
+              if [ -f ./buildscripts/ci/tools/make_release_channel_env.sh ]; then
+                bash ./buildscripts/ci/tools/make_release_channel_env.sh -c dev
+              fi
               bash ./buildscripts/ci/tools/make_version_env.sh "$BUILD_NUMBER"
               bash ./buildscripts/ci/tools/make_revision_env.sh "$MUSESCORE_REVISION"
               bash ./buildscripts/ci/tools/make_branch_env.sh "$TARGET_REF"

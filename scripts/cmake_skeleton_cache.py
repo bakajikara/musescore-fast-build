@@ -71,6 +71,8 @@ def _is_config_file(rel_posix: str, filename: str) -> bool:
         "buildscripts/ci/linux/setup.sh",
         "buildscripts/ci/linux/build.sh",
         "buildscripts/ci/linux/build_utest.sh",
+        "buildscripts/ci/macos/build.sh",
+        "buildscripts/ci/tools/get_app_build_mode.sh",
         "buildscripts/ci/vtests/build_and_pack.sh",
     ):
         return True
