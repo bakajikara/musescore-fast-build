@@ -1648,7 +1648,7 @@ jobs:
             local target="$1"
             local bdir="$2"
             local install_dir
-            install_dir="$(cd "$bdir" && realpath "$(tr -d '\r\n' < PREFIX.txt)")"
+            install_dir="$(cd "$bdir" && realpath -m "$(tr -d '\r\n' < PREFIX.txt)")"
             rm -rf "$install_dir"
 
             if [ "$target" = "linux_x64" ]; then
