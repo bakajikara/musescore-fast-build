@@ -1,54 +1,79 @@
 # musescore-fast-build
 
-Windows x64 Portable (`devel`) build workflow for MuseScore, separated from the fork repository so `main` and PR branches stay untouched.
+Fast distributed CI build and test workflows for MuseScore across **Windows**, **Linux**, and **macOS**, separated from the fork repository so `main` and PR branches stay untouched.
 
-## What it does differently from upstream `build_windows.yml`
+## Workflows
 
-- **Direct Qt caching**: Caches the extracted Qt directory directly via `actions/cache` and only runs `install-qt-action` on a cache miss, avoiding per-run `pip` wheel builds.
-- **Unified `meta` cache (`qmlcachegen`, `cmake_autogen`, `lrelease`, CMake skeleton, `vcvars`, prebuilt tools)**:
-  - [`scripts/cmake_skeleton_cache.py`](scripts/cmake_skeleton_cache.py): Caches the clean pre-build `build.release/` CMake configure skeleton (`skeleton.tar`, speculatively extracted in parallel with source tarball downloads), PortableApps `build.install/App/AppInfo/appinfo.ini` (with per-run `BUILD_NUMBER` and `MUSESCORE_REVISION` patching), `msvc-extra-files.txt`, `vcvars64.bat` environment diff (`vcvars-env.bat`), and compiled Qt translation `.qm` files (`lrelease` cache), keyed by a deterministic hash of all `CMakeLists.txt`/`*.cmake`/`*.in`/`*.qrc` files, upstream `buildscripts/ci/windows/build.bat` & `setup.bat` & `ninja_build.sh`, source file paths, and toolchain versions.
-  - [`scripts/upstream_cmake_configure.py`](scripts/upstream_cmake_configure.py): On a CMake skeleton miss, executes upstream `buildscripts/ci/windows/build.bat --portable ON|OFF` under a `BASH_ENV` shim that rewrites `-GNinja` to `-G FASTBuild` and appends FASTBuild/`lld-link` overrides, automatically inheriting new upstream CMake flags without manual workflow edits.
-  - [`scripts/upstream_setup.py`](scripts/upstream_setup.py): Extracts the PortableApps.com Launcher URL from upstream `buildscripts/ci/windows/setup.bat` and runs a filtered copy of `setup.bat --portable ON` (skipping only cached/unused PortableApps archive downloads) so new upstream tools or SDKs added to `setup.bat` are installed automatically; `prepare` also warns if upstream `build_windows.yml` introduces unhandled `uses:` actions or `choco install` packages.
-  - [`cmd/qmlcachegen-cache`](cmd/qmlcachegen-cache/main.go): Wraps `Qt/.../bin/qmlcachegen.exe` in place and caches generated `.cpp` and `.aotstats` outputs keyed by binary hash, CLI flags, target `.qml`, `.qrc` resources, `qmldir` / `*.qmltypes`, and imported local module `.qml` files.
-  - [`cmd/autogen-cache`](cmd/autogen-cache/main.go): Wraps `cmake -E cmake_autogen` Exec nodes (both direct and `.bat`) and caches Qt AUTOMOC/AUTOUIC outputs keyed by `AutogenInfo.json`, `moc`/`uic` hashes, source/header hashes, and exact `DEP_FILE` header verification.
-  - Prebuilt Go helpers, FASTBuild, and PortableApps Launcher are cached inside the same unified `meta` cache so warm base-branch builds download only 3 caches total (`Qt`, `FASTBuild`, `meta`).
-- **Parallel tarball source fetch**: Dynamically resolves all non-doc submodules from `.gitmodules`, downloads `MuseScore` and every submodule tarball concurrently (with stall timeouts and retries), and fetches this repository's helper scripts via a sub-second tarball instead of `actions/checkout` on worker/coordinator nodes.
-- **Sharded K-Coordinator FASTBuild + `lld-link` over Tailscale**: Uses CMake's `FASTBuild` generator (`-G FASTBuild`) with `lld-link.exe` auto-detection, standard object caching, deterministic `rcc` timestamps (`SOURCE_DATE_EPOCH`), `-DCMAKE_FASTBUILD_DISABLE_OUTPUT_PRECHECK_EXEC=ON`, `-nolocalrace` scheduling, and symmetric `windows-2025` runners over Tailscale (default `20` nodes, `K=8` fastest VMs elected as sharded Coordinators + `12` shared work-stealing `FBuildWorker` nodes; automatically falls back to `1` node if Tailscale secrets are not configured).
-  - [`scripts/elect_coordinator.py`](scripts/elect_coordinator.py): Runs a fast multi-threaded zlib CPU benchmark across runners over Tailscale TCP `31267`, uses fast-quorum election with parallel HTTP push + coordinator ack retry so the top `K` fast-arriving VMs become sharded Coordinators (rank 1 = Primary, ranks 2..K = Secondaries; late-arriving nodes automatically become Workers), clamps shard weights within ±15% of median, and configures shared work-stealing plus Coordinator-to-Worker morphing once Primary (Phase 2 wait) or a Secondary completes its shard.
-  - [`cmd/fbuild-unity-order`](cmd/fbuild-unity-order/main.go): Materializes `Unity()` files in CMake's `target_sources` order, isolates volatile-macro (`__DATE__`/`__TIME__`/`MUSE_APP_BUILD_NUMBER`) files out of Unity TUs so they do not poison neighboring cache hits, materializes cached `lrelease` `.qm` files directly in-process, rewrites `ObjectList`-owned `.obj` references in `Exec()` / `Alias()`, scopes MSVC `.ExtraFiles` to `Compiler_C` / `Compiler_CXX`, sets `.WorkerConnectionLimit = 32`, decouples compile-time/autogen `.PreBuildDependencies` from upstream static `Library` targets (`-decouple-compile-libs`), wraps `cmake_autogen` Execs with `autogen-cache`, partitions static libraries across `K` speed-weighted shards, and emits a minimal Phase 3 link-only BFF (`fbuild-link.bff`) that links `MuseScore4.exe` directly via `lld-link.exe` without re-evaluating Phase 1 `ExecAlways` nodes.
-  - [`scripts/shard_sync.py`](scripts/shard_sync.py): Streams gzip-compressed `.lib` archives and cache deltas (FASTBuild, `qmlcachegen`, `autogen`) from Secondary Coordinators to Primary and signals instant completion to Workers over Tailscale control port TCP `31265`.
-  - [`scripts/rolling_release.py`](scripts/rolling_release.py): Publishes daily `main` build archives to a rolling `nightly` GitHub pre-release with per-target SHA manifest tracking.
-  - [`scripts/resolve_msvc_extra_files.py`](scripts/resolve_msvc_extra_files.py): Resolves MSVC compiler DLL dependencies via `dumpbin /dependents` so remote workers run newer Visual Studio toolsets without hardcoded DLL lists.
-  - [`cmd/fbuild-progress`](cmd/fbuild-progress/main.go): Streams `[done/total]` object and library progress counters while preserving `FBuild.exe`'s exit code.
-- **Multi-target Windows builds with shared cache**: `build_windows.yml` supports `windows_portable` and `windows_x64` checkboxes in one cluster run. Both share the Qt, `meta`, and FASTBuild C++ object caches (over 95% identical objects). Manual runs upload uncompressed Actions artifacts; scheduled runs publish single-ZIP assets to the rolling `nightly` pre-release.
-- **Base + branch-delta cache saving and cleanup**: Base branches (`main`, `4.7`) maintain bounded full FASTBuild caches (`640 MiB`), while feature branches overlay and save only non-base delta objects (`256 MiB` LRU cap) via [`scripts/fbuild_delta_cache.py`](scripts/fbuild_delta_cache.py). Unchanged runs skip saving entirely, and superseded generations are cleaned up automatically.
+| Workflow | File | Targets / Purpose | Default Runners |
+| :--- | :--- | :--- | :--- |
+| **Build: All** | [`.github/workflows/build_all.yml`](.github/workflows/build_all.yml) | Builds all selected Windows, Linux, and macOS packages (plus optional `utest`/`vtest`) in one run within GitHub Free's 20-runner limit, with dynamic `Reinforce` workers | `15` Win/Linux + `5` macOS (`+5` bonus) |
+| **Build: Windows** | [`.github/workflows/build_windows.yml`](.github/workflows/build_windows.yml) | `windows_x64` (standalone), `windows_portable` (PortableApps ZIP) | `20` (`K=8` coordinators) |
+| **Build: Linux** | [`.github/workflows/build_linux.yml`](.github/workflows/build_linux.yml) | `linux_x64` (AppImage), `utest` (Unit Tests), `vtest` (Visual Tests AppImage) | `20` (`K=8` coordinators) |
+| **Build: macOS** | [`.github/workflows/build_macos.yml`](.github/workflows/build_macos.yml) | `macos_arm64` (Apple Silicon DMG), `macos_x64` (Intel DMG) | `5` (`K=5` coordinators) |
+| **Check: Unit Tests** | [`.github/workflows/check_utest.yml`](.github/workflows/check_utest.yml) | Builds and runs CTest unit tests distributed across Linux runners | `20` (`K=8` coordinators) |
+| **Check: Visual Tests** | [`.github/workflows/check_vtest.yml`](.github/workflows/check_vtest.yml) | Builds `vtest` AppImage and compares rendered scores against `nightly` reference PNGs (or a custom ref) | `20` (`K=8` coordinators) |
+| **Scheduled: Daily Warmup** | [`.github/workflows/scheduled.yml`](.github/workflows/scheduled.yml) | Daily `musescore/MuseScore@main` warmup, cache refresh, VTest reference PNG update, and `nightly` pre-release publish | `15` Win/Linux + `5` macOS (`+5` bonus) |
+| **Reinforce Workers** | [`.github/workflows/reinforce.yml`](.github/workflows/reinforce.yml) | Automatically spawns up to 5 bonus Linux/Windows `FBuildWorker` nodes once the 5-node macOS lane finishes | up to `5` |
 
-See [`docs/workarounds.md`](docs/workarounds.md) for external toolchain/upstream workarounds (such as the `lld-link` Windows SxS manifest fix and MSVC `.ExtraFiles` discovery) and their removal conditions.
+## Architecture & Optimizations
+
+- **Sharded K-Coordinator FASTBuild over Tailscale**: Uses CMake's `FASTBuild` generator (`-G FASTBuild`) with fast linkers (`lld-link.exe` on Windows, `mold` on Linux), standard object caching, deterministic `rcc` timestamps (`SOURCE_DATE_EPOCH`), and symmetric GitHub-hosted runners over Tailscale (automatically falls back to `1` node if Tailscale secrets are not configured).
+  - [`scripts/elect_coordinator.py`](scripts/elect_coordinator.py): Benchmarks runner CPU speed over Tailscale TCP `31267`, elects the top `K` fast-arriving VMs as sharded Coordinators (rank 1 = Primary, ranks `2..K` = Secondaries) with ±15% median-clamped shard weights, assigns remaining nodes as work-stealing `FBuildWorker`s, and morphs finished Coordinators into `FBuildWorker`s to help remaining shards.
+  - [`cmd/fbuild-unity-order`](cmd/fbuild-unity-order/main.go): Materializes `Unity()` files in CMake's `target_sources` order, isolates volatile-macro (`__DATE__`/`__TIME__`/`MUSE_APP_BUILD_NUMBER`) and `qrc_*.cpp` files out of Unity TUs, materializes cached `lrelease` `.qm` files in-process, injects compiler `.ExtraFiles`, decouples compile-time/autogen `.PreBuildDependencies` from upstream static libraries, wraps `cmake_autogen` Execs with `autogen-cache`, partitions static libraries across `K` weighted shards, reuses unchanged static libraries across sequential targets on the same runner, and emits a link-only Phase 3 BFF (`fbuild-link.bff`).
+  - [`scripts/shard_sync.py`](scripts/shard_sync.py): Streams compressed static library archives and cache deltas from Secondary Coordinators to Primary and broadcasts completion over Tailscale TCP `31265`.
+  - [`scripts/bonus_workers.py`](scripts/bonus_workers.py): Dynamically discovers `Reinforce` bonus workers over Tailscale and registers them into pre-reserved `/etc/hosts` (or Windows `hosts`) `fbn-bonus-*.fbn` slots mid-build.
+  - [`cmd/fbuild-progress`](cmd/fbuild-progress/main.go): Streams `[done/total]` per-shard progress counters while preserving `FBuild`'s exit code.
+- **Upstream CMake Presets & legacy branch compatibility**:
+  - [`scripts/upstream_cmake_configure.py`](scripts/upstream_cmake_configure.py): Runs upstream Windows/Linux/macOS CI build scripts (`CMakePresets.json` `--fresh --preset ci-*` as well as legacy `ninja_build.sh` on older branches such as `4.7`) under a configure shim that injects `-G FASTBuild` and FASTBuild/linker/single-arch overrides while skipping `--build`, `--install`, `prepare_appdir.sh`, and `make_appimage.sh` during the configure pass.
+  - [`scripts/upstream_setup.py`](scripts/upstream_setup.py): Runs filtered upstream Windows `setup.bat` while reusing cached PortableApps Launcher downloads.
+  - [`scripts/resolve_msvc_extra_files.py`](scripts/resolve_msvc_extra_files.py): Discovers MSVC compiler DLL dependencies dynamically via `dumpbin /dependents` for distributed workers.
+- **Direct Qt, `apt`, AppDir runtime, and unified `meta` caches**:
+  - Caches extracted Qt directories directly via `actions/cache` (and Ubuntu `.deb` archives on Linux) to avoid redundant downloads.
+  - [`scripts/cmake_skeleton_cache.py`](scripts/cmake_skeleton_cache.py): Caches pre-build CMake configure skeletons (`skeleton.tar`, speculatively extracted in parallel with source tarball downloads), shared SoundFont assets, Windows `vcvars64.bat` environment diffs, and `lrelease` `.qm` translations, patching `BUILD_NUMBER` and `MUSESCORE_REVISION` in place on cache hits.
+  - [`cmd/qmlcachegen-cache`](cmd/qmlcachegen-cache/main.go) & [`cmd/autogen-cache`](cmd/autogen-cache/main.go): Cache Qt `qmlcachegen`, `AUTOMOC`, and `AUTOUIC` outputs across runs.
+  - [`scripts/appdir_runtime_cache.py`](scripts/appdir_runtime_cache.py): Caches `linuxdeploy` / Qt runtime libraries and rpaths for fast Linux AppImage repacking.
+  - Prebuilt Go helpers, FASTBuild, CMake fallback (Linux/macOS), and packaging tools live in the unified `meta` cache.
+- **Parallel tarball source fetch**: Resolves all non-doc submodules from `.gitmodules` and fetches `MuseScore`, submodule tarballs, and this repository's helper scripts concurrently.
+- **Bounded base + branch-delta FASTBuild caches**: Base branches (`main`, `4.7`) keep bounded full FASTBuild caches (`512 MiB` for Release targets on Windows/Linux/macOS, `1024 MiB` for Linux Debug `utest`/`vtest`), while feature branches overlay and save only delta objects (`256 MiB` LRU cap) via [`scripts/fbuild_delta_cache.py`](scripts/fbuild_delta_cache.py). Unchanged runs skip saving, and superseded cache generations are pruned automatically.
+- **Distributed Unit & Visual Testing**: [`scripts/dist_test_runner.py`](scripts/dist_test_runner.py) distributes CTest suites (`utest`) and score-rendering visual tests (`vtest`) across runners, generating HTML visual diff reports against `nightly` reference PNGs (or a specified reference branch/commit).
+- **Rolling pre-releases**: [`scripts/rolling_release.py`](scripts/rolling_release.py) publishes built packages (`Windows-x86_64.zip`, `Windows-Portable-x86_64.zip`, `Linux-x86_64.AppImage`, `macOS-arm64.dmg`, `macOS-x86_64.dmg`, plus `Linux-vtest.AppImage` and `vtest-reference-pngs.tar.gz`) to `nightly` or any custom `release_tag` with direct download links and an empty `release-empty` target branch so auto-generated source archives stay minimal.
+
+See [`docs/workarounds.md`](docs/workarounds.md) for external toolchain/upstream workarounds and their removal conditions.
 
 ## Usage
 
-Run **Build: Windows** from the Actions tab (or with `gh`):
+Run any workflow from the GitHub Actions tab or via `gh`:
 
 ```bash
-gh workflow run build_windows.yml -f ref=my-branch
-gh workflow run build_windows.yml -f ref=my-branch -f windows_portable=true -f windows_x64=true
+# Build all default desktop packages (Windows x64/Portable, Linux AppImage, macOS arm64/x64)
+gh workflow run build_all.yml -f ref=my-branch
+
+# Build all desktop packages and publish to a custom rolling pre-release tag
+gh workflow run build_all.yml -f ref=my-branch -f release_tag=my-branch
+
+# Build individual platforms
+gh workflow run build_windows.yml -f ref=my-branch -f windows_x64=true -f windows_portable=true
+gh workflow run build_linux.yml -f ref=my-branch -f linux_x64=true
+gh workflow run build_macos.yml -f ref=my-branch -f macos_arm64=true -f macos_x64=true
+
+# Run distributed Unit Tests or Visual Tests on Linux
+gh workflow run check_utest.yml -f ref=my-branch
+gh workflow run check_vtest.yml -f ref=my-branch
 ```
 
-Inputs:
-- `ref`: Branch, tag, or commit SHA to build (default: `main`).
-- `repository`: Target `owner/repo` (default: `<owner>/MuseScore`).
-- `windows_portable`: Build PortableApps package (default: `true`).
-- `windows_x64`: Build standalone Windows x64 package (default: `false`).
-- `nodes`: Total Windows runners (`20`, `16`, `12`, `10`, `8`, `6`, `4`, `2`, `1`; default: `20`). Falls back to `1` if Tailscale secrets are not set. Choosing values that sum to `20` (e.g., `10+10`, `12+8`, `16+4`) lets multiple builds run concurrently within GitHub Free's 20-runner limit.
-- `coordinators`: Number of sharded FASTBuild coordinators `K` (`8`, `6`, `5`, `4`, `3`, `2`, `1`; default: `8`).
-- `base_ref`: Fallback cache branch; auto-detected from Qt version when left empty (`6.10.*` -> `4.7`, otherwise `main`).
-- `qt_version`: Optional Qt version override; normally read from the target commit's `.github/workflows/build_windows.yml`.
-- `clean_cache`: Skip restoring FASTBuild and `meta` caches.
-- `skip_fbuild_cache`: Skip restoring the FASTBuild C++ object cache only (keep `meta` cache including CMake skeleton, `qmlcachegen`, `autogen`, `lrelease`, and prebuilt tools).
+Common inputs across build/check workflows:
+- `ref`: Branch, tag, or commit SHA to build/test (default: `main`).
+- `repository`: Target `owner/repo` (blank = `<owner>/MuseScore`).
+- `nodes`: Total runners to allocate (`1`–`20` on Windows/Linux, `1`–`5` on macOS; falls back to `1` if Tailscale secrets are unset).
+- `coordinators`: Number of sharded FASTBuild coordinators `K` (`1`–`nodes`; default: `8` on Windows/Linux, `5` on macOS).
+- `release_tag`: Pre-release tag to publish packages to (blank = upload Actions artifacts with 7-day retention).
+- `base_ref`: Fallback cache base branch (blank = auto-detected from Qt version: `6.10.*` -> `4.7`, otherwise `main`).
+- `qt_version`: Optional Qt version override (normally read from the target commit's upstream workflow).
+- `clean_cache` / `skip_fbuild_cache`: Bypass all caches or only the FASTBuild C++ object cache.
 
 ## Optional distributed compilation (Tailscale)
 
-To enable multi-node `FBuild.exe -dist` across GitHub-hosted runners, add two Actions repository secrets from a Tailscale OAuth client (`Keys -> Auth Keys -> Write`, scoped to `tag:ci`):
+To enable multi-node FASTBuild distribution across GitHub-hosted runners, add two Actions repository secrets from a Tailscale OAuth client (`Keys -> Auth Keys -> Write`, scoped to `tag:ci`):
 
 - `TS_OAUTH_CLIENT_ID`
 - `TS_OAUTH_SECRET`
@@ -65,6 +90,6 @@ In the tailnet Grants policy, define `tag:ci` and allow traffic between `tag:ci`
 
 Without these secrets, workflows skip Tailscale and run a single-node FASTBuild build.
 
-## Scheduled warmup and nightly pre-release
+## Scheduled warmup & nightly pre-release
 
-`.github/workflows/scheduled.yml` runs daily at 00:37 UTC (09:37 JST) against `musescore/MuseScore@main`, calling target workflows sequentially within GitHub Free's 20-runner limit and publishing built archives to the rolling `nightly` pre-release. If `main` has not moved since the latest warmup cache (less than 5 days old) and all target assets in `nightly` already match that commit SHA, the build is skipped.
+[`.github/workflows/scheduled.yml`](.github/workflows/scheduled.yml) runs daily at 00:37 UTC (09:37 JST) against `musescore/MuseScore@main`. It runs the Windows (`15` nodes) -> Linux (`15` nodes) lane in parallel with macOS (`5` nodes) to stay within GitHub Free's 20-runner cap, dispatches up to `5` bonus `Reinforce` workers once macOS finishes, refreshes all base caches and VTest reference PNGs, and publishes built archives to the rolling `nightly` pre-release. If `main` has not moved since the latest warmup cache (< 5 days old) and all `nightly` assets already match that commit SHA, unchanged OS lanes are skipped automatically.
